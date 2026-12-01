@@ -1,6 +1,7 @@
 #pragma once
 #include "MachImage.h"
-#include "SapMachine.h"   // reuse SapShims
+#include "ShimRuntime.h"   // reuse SapShims
+#include "catalina_symbols.h"   // cat::ams / cat::coreadi / cat::corefp symbol names
 
 #include <array>
 #include <cstdint>
@@ -14,62 +15,82 @@ struct uc_struct;
 typedef struct uc_struct uc_engine;
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  StoreAgentMachine
+//  CryptoEngine
 //
-//  Port of ipatool internal/sap/machine/storeagent.go.
-//
-//  Runs the Apple storeagent binary under Unicorn x86-64 alongside the
-//  usual CoreFP/CommerceCore/CommerceKit dylibs to decrypt macOS .pkg files
-//  purchased from the App Store.
+//  Runs the Catalina (10.15) AppleMediaServices FairPlay/ADI agent under Unicorn
+//  x86-64 — with CoreADI + CoreFP dlopen()'d — to produce the kbsync keybag blob,
+//  provision ADI/anisette, and decrypt macOS .pkg files from the App Store.
+//  Entry points are resolved by name (see catalina_symbols.h).
 //
 //  Usage:
-//      auto sa = StoreAgentMachine::Create(coreFP, commerceCore,
-//                                          commerceKit, coreFPIcxs, storeagent);
+//      auto sa = CryptoEngine::CreateFromAMS(appleMediaServices, coreFP,
+//                                                 coreFPIcxs, coreADI);
 //      auto globalCtx = sa->InitializeGlobal(hardwareID);  // raw MAC bytes
-//      auto session   = sa->InitializeSession(globalCtx, dpInfo);
-//      sa->DecryptChunk(session, data);   // in-place, 32 KB at a time
-//      sa->CloseSession(session);
+//      auto cryptRef   = sa->InitializeSession(globalCtx, dpInfo);
+//      sa->DecryptChunk(cryptRef, data);   // in-place, 32 KB at a time
+//      sa->CloseSession(cryptRef);
 // ─────────────────────────────────────────────────────────────────────────────
-class StoreAgentMachine {
+class CryptoEngine {
 public:
-    // coreADI is optional: pass the 10.9 CoreADI.framework/CoreADI binary
-    // (fat or x86-64) to enable the Adi* calls below; leave it empty otherwise.
-    static std::unique_ptr<StoreAgentMachine> Create(
+    // Catalina (10.15) asset set — the only factory. AppleMediaServices is the
+    // agent: it dlopen()s CoreADI and CoreFP at runtime and carries the
+    // FairPlay/ADI/SAP workers as local symbols, resolved BY NAME (see
+    // catalina_symbols.h). Pass the raw MAC to InitializeGlobal() as usual.
+    // hardwareID feeds the _get_mac_address shim (only the SAP path needs it;
+    // FairPlay/ADI pass the MAC explicitly, so it defaults to empty there).
+    static std::unique_ptr<CryptoEngine> CreateFromAMS(
+        std::vector<uint8_t> appleMediaServices,
         std::vector<uint8_t> coreFP,
-        std::vector<uint8_t> commerceCore,
-        std::vector<uint8_t> commerceKit,
         std::vector<uint8_t> coreFPIcxs,
-        std::vector<uint8_t> storeAgent,
-        std::vector<uint8_t> coreADI = {});
+        std::vector<uint8_t> coreADI,
+        std::vector<uint8_t> hardwareID = {});
 
-    ~StoreAgentMachine();
+    ~CryptoEngine();
 
     // Step 1: initialize global context with raw hardware ID bytes.
     // Returns a uint32 context handle.
     uint32_t InitializeGlobal(std::span<const uint8_t> hardwareID);
 
-    // Step 2: initialize a decryption session using dpInfo from the download Sinf.
-    // Returns a uint64 session handle.
+    // Step 2: initialize a decryption cryptRef using dpInfo from the download Sinf.
+    // Returns a uint64 cryptRef handle.
     uint64_t InitializeSession(uint32_t globalCtx,
                                std::span<const uint8_t> dpInfo);
 
     // Decrypt one chunk in-place (max kChunkSize bytes).
-    void DecryptChunk(uint64_t session, std::span<uint8_t> data);
+    void DecryptChunk(uint64_t cryptRef, std::span<uint8_t> data);
 
-    // Close the session.
-    void CloseSession(uint64_t session);
+    // Close the cryptRef.
+    void CloseSession(uint64_t cryptRef);
 
-    // kbsync blob for an account DSID — FairPlayKBSyncDataWithDSID, the
-    // storeagent function behind -[… _kbSyncDataWithDSID:]. Takes the context
+    // kbsync blob for an account DSID — FairPlayKeybagSyncData, the
+    // AMS-agent function behind -[… _kbSyncDataWithDSID:]. Takes the context
     // from InitializeGlobal(); no keybag in "SC Info" is needed.
     std::vector<uint8_t> KBSyncData(uint32_t globalCtx, uint64_t dsid);
 
+    // ── SAP signing (FairPlay domain) ─────────────────────────────────────────
+    // Secure Association Protocol handshake, used by SapSigner to sign the
+    // store's SAP setup (bag sign-sap-setup → fpinit.itunes.apple.com). The four
+    // workers live in the same AMS agent as the FairPlay/ADI ones, so they run on
+    // this one engine — no separate emulator instance.
+    //   Initialize(hardwareID)                       -> ctx
+    //   Exchange(version, hardwareID, ctx, input)    -> (output, result)
+    //   Sign(ctx, input)                             -> signature
+    //   Teardown(ctx)
+    uint64_t              Initialize(std::span<const uint8_t> hardwareID);
+    std::pair<std::vector<uint8_t>, int32_t>
+                          Exchange(uint32_t version,
+                                   std::span<const uint8_t> hardwareID,
+                                   uint64_t ctx,
+                                   std::span<const uint8_t> input);
+    std::vector<uint8_t>  Sign(uint64_t ctx, std::span<const uint8_t> input);
+    void                  Teardown(uint64_t ctx);
+
     // ── ADI (anisette "machine data", 10.9 Mac App Store flavour) ─────────────
     //
-    // storeagent never calls CoreADI directly: it dlopen()s
+    // the agent never calls CoreADI directly: it dlopen()s
     // CoreADI.framework, dlsym()s its two exports (cvu8io98wun, vdfut768ig)
     // and talks to them through a serialising marshaller. The functions below
-    // call storeagent's own C-ABI wrappers around that marshaller — the same
+    // call the agent's own C-ABI wrappers around that marshaller — the same
     // ones -[ADIProvisioningOperation run] and -[ADIController
     // _generateOTPOnCurrentThreadForDSID:withHandler:] use.
     //
@@ -95,7 +116,7 @@ public:
 
     // X-Apple-MD-M (machine ID) and X-Apple-MD (one-time password).
     struct AdiOTP { std::vector<uint8_t> machineID; std::vector<uint8_t> otp; };
-    // nullopt (with status) when the DSID is not provisioned — storeagent
+    // nullopt (with status) when the DSID is not provisioned — the agent
     // then simply omits the MD headers.
     std::optional<AdiOTP> AdiRequestOTP(uint64_t dsid, int32_t* status = nullptr);
 
@@ -106,6 +127,14 @@ public:
     // machineId pair for md-sync-machine out. Throws on a non-zero status.
     struct AdiSyncResult { std::vector<uint8_t> clientData; std::vector<uint8_t> machineId; };
     AdiSyncResult AdiSynchronize(uint64_t dsid, std::span<const uint8_t> serverData);
+
+    // IDMS routing info (X-Apple-I-MD-RINFO). CoreADI persists it to adi.pb, so
+    // set it once from the server-provided RINFO and read it back thereafter —
+    // no need to hardcode a .gsaid value on the Catalina path.
+    //   +[AKADIProxy setIDMSRoutingInfo:forDSID:] → ADISetIDMSRouting(dsid, rinfo)
+    //   +[AKADIProxy getIDMSRoutingInfo:forDSID:] → ADIGetIDMSRouting(dsid, &rinfo)
+    int32_t  AdiSetIDMSRouting(uint64_t dsid, uint64_t routingInfo);
+    uint64_t AdiGetIDMSRouting(uint64_t dsid, int32_t* status = nullptr);
 
     // syncState from the md-sync-machine reply (sent as X-Apple-MD-S). Kept in
     // the exported ADI state, outside the guest-visible virtual roots.
@@ -125,7 +154,7 @@ public:
     static constexpr size_t kChunkSize = 0x8000; // 32 KB — matches Go storeAgentChunkSize
 
 private:
-    StoreAgentMachine() = default;
+    CryptoEngine() = default;
 
     // ── guest address space ───────────────────────────────────────────────────
     // SAP images share the same layout as in SapMachine
@@ -144,43 +173,52 @@ private:
     static constexpr uint64_t kStackEnd     = kStackBase + kStackSize;
     static constexpr uint64_t kPageSize     = 0x1000;
 
-    // ── entry points (hardcoded offsets from storeagent.go) ──────────────────
-    static constexpr uint64_t kGlobalInit   = kAgentBase + 0x0c5fc0;
-    static constexpr uint64_t kSessionInit  = kAgentBase + 0x0debd0;
-    static constexpr uint64_t kDecryptEntry = kAgentBase + 0x0ee700;
-    static constexpr uint64_t kSessionClose = kAgentBase + 0x1212d0;
+    // ── entry points ─────────────────────────────────────────────────────────
+    // Instance members resolved BY NAME from AppleMediaServices in CreateFromAMS
+    // (see catalina_symbols.h). Default 0 — a 0 here means CreateFromAMS failed to
+    // resolve the symbol (Invoke would fault loudly), never a silent wrong address.
+    uint64_t FairPlayInitContext      = 0; // _XtCqEf5X
+    uint64_t FairPlayCryptBegin       = 0; // _NOAHabXy
+    uint64_t FairPlayDecryptOneSample = 0; // _YHrWZQ6wU
+    uint64_t FairPlayCryptEndAll      = 0; // _Hz73b
     // (ctx, dsid, 0, 1, &outPtr, &outLen) -> 0 on success
-    static constexpr uint64_t kKBSyncData   = kAgentBase + 0x0c93c0;
+    uint64_t FairPlayKeybagSyncData   = 0; // _Mt76Vq80ux
     // (globalCtx, keybag, len) — FairPlay keybag import used by
     // -[ADIProvisioningOperation run] ("Imported FP keybag from machine provisioning")
-    static constexpr uint64_t kImportKeyBag = kAgentBase + 0x0d5ce0;
+    uint64_t FairPlayImportKeybagData = 0; // _lCUad
 
-    // ADI wrappers (storeagent 10.9, Pisa-215.1), all return int32 status:
+    // ADI wrappers, all return int32 status:
     //   start (u64 dsid, u8* spim, u32 len, u8** cpim, u32* cpimLen, u32* session)
     //   end   (u32 session, u8* settingInfo, u32 len, u8* transportKey, u32 len)
     //   otp   (u64 dsid, u8** mid, u32* midLen, u8** otp, u32* otpLen)
     //   erase (u64 dsid)
     //   sync  (u64 dsid, u8* sim, u32 len, u8** machineId, u32* len,
     //          u8** clientData, u32* len)  — 7th argument on the stack
-    static constexpr uint64_t kAdiStart     = kAgentBase + 0x1a8cf0;
-    static constexpr uint64_t kAdiEnd       = kAgentBase + 0x1a9880;
-    static constexpr uint64_t kAdiOTP       = kAgentBase + 0x1aa100;
-    static constexpr uint64_t kAdiErase     = kAgentBase + 0x1aed40;
-    static constexpr uint64_t kAdiSync      = kAgentBase + 0x1ab240;
+    uint64_t ADIProvisioningStart = 0; // _rsegvyrt87
+    uint64_t ADIProvisioningEnd   = 0; // _uv5t6nhkui
+    uint64_t ADIOTPRequest        = 0; // _qi864985u0
+    uint64_t ADIProvisioningErase = 0; // _p435tmhbla
+    uint64_t ADISynchronize       = 0; // _tn46gtiuhw
+    uint64_t ADISetIDMSRouting    = 0; // _gJa8aF901k  (dsid, routingInfo)
+    uint64_t ADIGetIDMSRouting    = 0; // _jkag7Bg01u  (dsid, uint64* out)
     // Host-side slot for syncState inside the virtual-file map (not under a
     // virtual root, so guest code never sees it).
     static constexpr const char* kSyncStatePath = "/ipatool/adi-sync-state";
 
-    // dlopen() path storeagent uses for CoreADI (plain string at 0x10021b310)
+    // dlopen() path the agent uses for CoreADI (plain string at 0x10021b310)
     static constexpr const char* kCoreADIPath =
         "/System/Library/PrivateFrameworks/CoreADI.framework/CoreADI";
+    // dlopen() path AMS uses for CoreFP (AMS loads CoreFP dynamically too, unlike
+    // the Mavericks setup where CoreFP was a statically-linked image).
+    static constexpr const char* kCoreFPPath =
+        "/System/Library/PrivateFrameworks/CoreFP.framework/CoreFP";
     // Directory trees guest code may create files in (virtual FS roots):
     // CoreADI's adi.pb and FairPlay's keybag store (SC Info.sidb/.sidd/.sidn),
     // which ImportKeyBag() writes after provisioning.
     static constexpr const char* kAdiVirtualRoot    = "/Users/Shared/adi";
     static constexpr const char* kSCInfoVirtualRoot = "/Users/Shared/SC Info";
 
-    // SC Info path expected by storeagent (shimmed via open())
+    // SC Info path expected by the agent (shimmed via open())
     static constexpr const char* kSCInfoPath = "/Users/Shared/SC Info";
 
     // ── helpers ───────────────────────────────────────────────────────────────
@@ -193,6 +231,9 @@ private:
     uint64_t GuestRead64(uint64_t addr);
     uint32_t GuestRead32(uint64_t addr);
     std::vector<uint8_t> GuestReadBytes(uint64_t addr, uint32_t len);
+    // Read an (out-ptr, out-len) pair written by a SAP worker, then dispose the
+    // guest buffer via FairPlayDisposeStorage. Returns the bytes.
+    std::vector<uint8_t> ConsumeOutput(uint64_t ptrField, uint64_t lenField);
     void     RequireADI() const;
 
     uc_engine*                uc_            = nullptr;
@@ -200,5 +241,11 @@ private:
     std::array<uint8_t, 16>   hostUUID_{};
     std::unique_ptr<SapShims> shims_;
     uint64_t                  scratchCursor_ = 0;
-    uint64_t                  disposeFn_     = 0; // CommerceKit FairPlayDisposeStorage
+    uint64_t                  FairPlayDisposeStorage     = 0; // _jEHf8Xzsv8K (AMS)
+
+    // SAP signing workers (resolved by name from AMS in CreateFromAMS).
+    uint64_t FairPlaySAPInit     = 0; // _cp2g1b9ro
+    uint64_t FairPlaySAPExchange = 0; // _Mib5yocT
+    uint64_t FairPlaySAPSign     = 0; // _Fc3vhtJDvr
+    uint64_t FairPlaySAPTeardown = 0; // _IPaI1oem5iL
 };

@@ -76,6 +76,7 @@ static constexpr uint32_t LC_DYLD_INFO_ONLY      = 0x22 | 0x80000000u;
 static constexpr uint32_t LC_DYLD_EXPORTS_TRIE   = 0x80000033u;
 
 // N_TYPE mask / values
+static constexpr uint8_t  N_STAB = 0xE0;   // debug/stab entries (skip these)
 static constexpr uint8_t  N_TYPE  = 0x0E;
 static constexpr uint8_t  N_SECT  = 0x0E;
 static constexpr uint8_t  N_EXT   = 0x01;
@@ -533,18 +534,22 @@ void MachImage::WalkTrie(const uint8_t* trie, size_t len,
 
 void MachImage::ParseSymtab(const uint8_t* syms, uint32_t nsyms,
                               const char* strtab, uint32_t strsize) {
+    // Captures both external and *local* section-defined symbols. Modern
+    // consolidated dylibs (e.g. AppleMediaServices) keep the FairPlay/ADI
+    // workers as LOCAL symbols, not export-trie entries, so resolving them by
+    // name needs the local nlist too. Debug/stab entries and undefined symbols
+    // are skipped; the export trie still wins on any name collision.
     for (uint32_t i = 0; i < nsyms; ++i) {
         nlist_64 nl;
         std::memcpy(&nl, syms + i * sizeof(nlist_64), sizeof(nl));
 
-        // Skip stabs, undefined, and non-external
-        if ((nl.n_type & N_TYPE) != N_SECT) continue;
-        if (!(nl.n_type & N_EXT)) continue;
+        if (nl.n_type & N_STAB) continue;              // debug/stab entry
+        if ((nl.n_type & N_TYPE) != N_SECT) continue;  // must be defined in a section
         if (nl.n_value == 0) continue;
         if (nl.n_strx == 0 || nl.n_strx >= strsize) continue;
 
         std::string sym(strtab + nl.n_strx);
-        if (exports_.count(sym) == 0)          // trie wins if both present
+        if (exports_.count(sym) == 0)          // trie / earlier entry wins
             exports_[std::move(sym)] = nl.n_value;
     }
 }

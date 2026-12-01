@@ -1,8 +1,9 @@
-#include "SapMachine.h"
+#include "ShimRuntime.h"
 
 #include <unicorn/unicorn.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <functional>
 #include "compat_format.h"
+#include "catalina_symbols.h"   // cat::coreadi::Worker / Second
 #include <random>
 #include <stdexcept>
 
@@ -144,6 +146,18 @@ void SapShims::Dispatch(uint64_t addr) {
     if (it == entries_.end()) {
         Fail(ipt::format("guest entered unknown shim {:#x}", addr));
         return;
+    }
+    // Trace EVERY shim call (not just unimplemented ones), and print the guest
+    // RETURN ADDRESS it was called from — [RSP] holds it right after the guest's
+    // `call`, i.e. the instruction just past the call site. Lets us map each shim
+    // call back to a function/offset in the disassembly (AMS @ 0x1000c0.., CoreFP
+    // @ 0x100000.., CoreADI @ 0x100100..). Gated behind IPATOOL_SHIM_TRACE.
+    if (traceUnknown_) {
+        uint64_t rsp = 0, ret = 0;
+        uc_reg_read(uc_, UC_X86_REG_RSP, &rsp);
+        uc_mem_read(uc_, rsp, &ret, 8);
+        std::fprintf(stderr, "[call] %-30s <- %#018llx\n",
+                     it->second.first.c_str(), (unsigned long long)ret);
     }
     try { it->second.second(); }
     catch (const std::exception& e) { Fail(ipt::format("{}: {}", it->second.first, e.what())); }
@@ -506,6 +520,13 @@ void SapShims::RegisterPlatformServices() {
         "_CFUUIDCreateString", "_IORegistryEntryFromPath",
         "_IORegistryEntrySearchCFProperty", "_IOServiceMatching",
         "_getenv", "_pthread_self",
+        "_getuid",                            // 0 = root (matches Majd's returnZero)
+        "_CFBundleCopyResourcesDirectoryURL", // NULL URL → CoreFP falls back to ./CoreFP.icxs
+        // CoreADI /Users/Shared/adi setup: permissions + Time-Machine exclusion.
+        // All no-ops in our VFS (Majd returnZero's these).
+        "_umask", "_chmod", "_fchmod",
+        "_CSBackupSetItemExcluded", "_CSBackupIsItemExcluded",
+        "_CFURLCopyResourcePropertyForKey", "_CFURLSetResourcePropertyForKey",
     }, [this]() { SetResult(0); });
 
     // ── returnFakeHandle group ────────────────────────────────────────────────
@@ -513,15 +534,24 @@ void SapShims::RegisterPlatformServices() {
         "_CFDictionaryGetValue", "_DADiskCopyDescription",
         "_DADiskCreateFromBSDName", "_DASessionCreate",
         "_IORegistryEntryCreateCFProperty",
+        // Catalina CoreFP looks up its own bundle during GlobalInit; hand back a
+        // non-NULL handle so it takes the "bundle found" path and reveals which
+        // bundle method it calls next (instead of silently skipping it on NULL).
+        "_CFBundleGetBundleWithIdentifier",
+        // CoreADI builds a CFURL for /Users/Shared/adi; it uses the handle opaquely
+        // (actual file I/O goes through raw-path stat/open). Non-NULL = Majd's path.
+        "_CFURLCreateFromFileSystemRepresentation",
     }, [this]() { SetResult(kFakeHandle); });
 
     // ── returnZero (release/mutex) group ──────────────────────────────────────
     AddAliases({
         "_CFRelease", "_IOObjectRelease",
         "_pthread_mutex_lock", "_pthread_mutex_unlock",
-        "_pthread_rwlock_init",  "_pthread_rwlock_init$UNIX2003",
-        "_pthread_rwlock_unlock","_pthread_rwlock_unlock$UNIX2003",
-        "_pthread_rwlock_wrlock","_pthread_rwlock_wrlock$UNIX2003",
+        "_pthread_rwlock_init",   "_pthread_rwlock_init$UNIX2003",
+        "_pthread_rwlock_destroy","_pthread_rwlock_destroy$UNIX2003",
+        "_pthread_rwlock_rdlock", "_pthread_rwlock_rdlock$UNIX2003",
+        "_pthread_rwlock_unlock", "_pthread_rwlock_unlock$UNIX2003",
+        "_pthread_rwlock_wrlock", "_pthread_rwlock_wrlock$UNIX2003",
     }, [this]() { SetResult(0); });
 
     // ── returnMinusOne group ───────────────────────────────────────────────────
@@ -534,6 +564,24 @@ void SapShims::RegisterPlatformServices() {
     AddAliases({"_abort", "___stack_chk_fail", "dyld_stub_binder"},
                []() { throw std::runtime_error("guest aborted"); });
 
+    // ── __chkstk_darwin — stack probe ──────────────────────────────────────────
+    // Modern clang (Catalina+ toolchain) emits a call to ____chkstk_darwin in the
+    // prologue of functions with large stack frames. The ABI is non-standard:
+    //     mov  $frame_size, %eax
+    //     call ____chkstk_darwin   ; probes the frame's pages, PRESERVES %rax
+    //     sub  %rax, %rsp          ; caller subtracts the frame size afterwards
+    // The default "unimplemented import" handler does SetResult(0), which zeroes
+    // %rax → the caller then does `sub $0, %rsp`, the frame collapses to nothing,
+    // locals overwrite the caller's frame/return address, and FairPlay's
+    // GlobalInit comes back -42076. The 10.9 binaries predate __chkstk_darwin, so
+    // this only bites on the Catalina (AMS/CoreFP) asset set.
+    //
+    // Our guest stack is fully pre-mapped (kStackBase..kStackEnd, UC_PROT_ALL) —
+    // no guard page, no lazy growth — so there is nothing to probe. The only
+    // requirement is to return WITHOUT touching any register. An empty handler
+    // does exactly that: no SetResult → %rax (and everything else) is preserved.
+    AddAliases({"____chkstk_darwin", "___chkstk_darwin"}, []() { /* no-op: preserve %rax */ });
+
     // ── CFString ──────────────────────────────────────────────────────────────
     AddFunction("_CFStringCreateWithCString", [this]() {
         std::string val = GuestReadCString(Arg(1)); // arg0=allocator, arg1=cstr
@@ -542,10 +590,23 @@ void SapShims::RegisterPlatformServices() {
         else
             SetResult(0);
     });
-    AddFunction("_CFStringCreateWithCStringNoCopy", [this]() { SetResult(0); });
+    // Return the input C-string pointer itself as the CFString "handle", so a
+    // later CFStringGetCString can read the original string back. Returning NULL
+    // here (the old behaviour) drops the string FairPlay round-trips through a
+    // NoCopy CFString during GlobalInit → the readback is empty → -42408.
+    AddFunction("_CFStringCreateWithCStringNoCopy", [this]() { SetResult(Arg(1)); });
     AddFunction("_CFStringGetCString", [this]() {
-        uint64_t buf = Arg(1); uint64_t cap = Arg(2);
-        if (buf && cap) { uint8_t nul = 0; GuestWrite(buf, &nul, 1); }
+        uint64_t handle = Arg(0), buf = Arg(1), cap = Arg(2);
+        if (!buf || !cap) { SetResult(0); return; }
+        // The handle is the char* pointer handed back by …NoCopy above; read the
+        // original string from it (NULL / sentinel handle → empty string).
+        std::string value;
+        if (handle != 0 && handle != kFakeHandle)
+            value = GuestReadCString(handle);
+        std::string enc = value;
+        enc.push_back('\0');
+        if (enc.size() > cap) { SetResult(0); return; }
+        GuestWrite(buf, enc.data(), enc.size());
         SetResult(1);
     });
 
@@ -611,28 +672,46 @@ void SapShims::RegisterPlatformServices() {
     // ── dlopen / dlsym ────────────────────────────────────────────────────────
     AddFunction("_dlopen", [this]() {
         std::string path = GuestReadCString(Arg(0));
-        if (path == kCoreFPDlPath) { SetResult(kFakeHandle); return; }
-        auto it = dylibs_.find(path);
+        uint64_t    handle;
+        const char* how;
+        if (path == kCoreFPDlPath) {
+            // CoreFP uses a sentinel handle; its symbols resolve via coreExports_
+            // (the dlsym fallback), NOT via a registered dylib.
+            handle = kFakeHandle; how = "CoreFP-sentinel";
+        } else {
+            auto it = dylibs_.find(path);
+            handle = (it != dylibs_.end()) ? it->second.handle : 0;
+            how    = (it != dylibs_.end()) ? "dylib" : "NULL";
+        }
         if (traceUnknown_)
-            std::fprintf(stderr, "[shim] dlopen(%s) -> %s\n", path.c_str(),
-                         it != dylibs_.end() ? "ok" : "NULL");
-        SetResult(it != dylibs_.end() ? it->second.handle : 0);
+            std::fprintf(stderr, "[dlopen] %s -> %#llx (%s)\n",
+                         path.c_str(), (unsigned long long)handle, how);
+        SetResult(handle);
     });
     AddFunction("_dlsym", [this]() {
         // arg0=handle, arg1=name — prepend '_' (Mach-O symbol convention)
         uint64_t    handle = Arg(0);
         std::string name   = "_" + GuestReadCString(Arg(1));
+        uint64_t    addr   = 0;
+        const char* src    = "NULL";
+        bool        matched = false;
         for (auto& [path, lib] : dylibs_) {
             if (lib.handle != handle) continue;
+            matched = true;
             auto e = lib.exports.find(name);
-            if (traceUnknown_)
-                std::fprintf(stderr, "[shim] dlsym(%s, %s) -> %s\n", path.c_str(), name.c_str(),
-                             e != lib.exports.end() ? "ok" : "NULL");
-            SetResult(e != lib.exports.end() ? e->second : 0);
-            return;
+            if (e != lib.exports.end()) { addr = e->second; src = "dylib"; }
+            else                        { src = "dylib-miss"; }
+            break;
         }
-        auto it = coreExports_.find(name);
-        SetResult(it != coreExports_.end() ? it->second : 0);
+        if (!matched) {
+            auto it = coreExports_.find(name);
+            if (it != coreExports_.end()) { addr = it->second; src = "coreExports"; }
+        }
+        if (traceUnknown_)
+            std::fprintf(stderr, "[dlsym] h=%#llx %s -> %#llx (%s)\n",
+                         (unsigned long long)handle, name.c_str(),
+                         (unsigned long long)addr, src);
+        SetResult(addr);
     });
 
     // ── gettimeofday ──────────────────────────────────────────────────────────
@@ -641,6 +720,15 @@ void SapShims::RegisterPlatformServices() {
         auto now = std::chrono::system_clock::now();
         auto secs = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
         auto usecs = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count() % 1'000'000;
+        // TEST HOOK: pin wall-clock to IPATOOL_FAKE_EPOCH (unix seconds) if set.
+        // Lets us check whether Catalina CoreFP's init rejects an expired
+        // certificate/credential (2019 assets run in 2026) without a rebuild.
+        if (const char* fe = std::getenv("IPATOOL_FAKE_EPOCH"); fe && *fe) {
+            secs  = static_cast<long long>(std::strtoll(fe, nullptr, 10));
+            usecs = 0;
+            if (traceUnknown_)
+                std::fprintf(stderr, "[time] gettimeofday pinned to epoch %lld\n", (long long)secs);
+        }
         if (tvAddr) {
             uint8_t tv[16] = {};
             uint64_t s64 = static_cast<uint64_t>(secs);
@@ -668,7 +756,13 @@ void SapShims::RegisterPlatformServices() {
     // ── pthread_once ─────────────────────────────────────────────────────────
     // When control != 0: mark done, push initializer as fake return address
     // so when this shim's RET fires, execution goes to initializer.
-    AddFunction("_pthread_once", [this]() {
+    // Trampoline: forces EAX=0 then returns to the real caller. pthread_once must
+    // return 0 to its caller regardless of what the initializer leaves in EAX;
+    // without this, the initializer's last result leaks out and callers that do
+    // `test eax,eax` after pthread_once (e.g. AMS _XtCqEf5X) wrongly see failure.
+    uint64_t onceRet0 = AddFunction("$pthread_once_ret0", [this]() { SetResult(0); });
+
+    AddFunction("_pthread_once", [this, onceRet0]() {
         uint64_t control     = Arg(0);
         uint64_t initializer = Arg(1);
 
@@ -677,13 +771,15 @@ void SapShims::RegisterPlatformServices() {
 
         GuestWrite64(control, 0);  // mark as done
 
-        // Push initializer onto guest stack — when this stub's RET fires,
-        // it will jump to initializer(). Initializer's RET returns to the
-        // original caller of pthread_once.
+        // Guest did `call pthread_once`, so [rsp] = real caller. Build a stack so
+        // control flows: this stub's RET → initializer → (its RET) → onceRet0
+        // trampoline (sets EAX=0) → (its RET) → real caller.
         uint64_t rsp = 0;
         UC_CHECK(uc_reg_read(uc_, UC_X86_REG_RSP, &rsp), "read RSP");
-        rsp -= 8;
-        GuestWrite64(rsp, initializer);
+        // caller already sits at [rsp]; after rsp-=16 it lands at [rsp+16].
+        rsp -= 16;
+        GuestWrite64(rsp,     initializer);  // RET here first
+        GuestWrite64(rsp + 8, onceRet0);     // then the EAX=0 trampoline
         UC_CHECK(uc_reg_write(uc_, UC_X86_REG_RSP, &rsp), "write RSP");
 
         SetResult(0);
@@ -739,6 +835,64 @@ void SapShims::RegisterPlatformServices() {
         if (lenAddr) GuestWrite64(lenAddr, 0);
         SetResult(0);
     });
+
+    // ── sysconf ────────────────────────────────────────────────────────────────
+    // Catalina CoreFP queries the page size (to round mmap lengths) before
+    // allocating scratch buffers. Returning 0 (the default stub) breaks that math.
+    AddFunction("_sysconf", [this]() {
+        switch (static_cast<int>(Arg(0))) {
+            case 29: SetResult(0x1000);  return;  // _SC_PAGESIZE / _SC_PAGE_SIZE
+            case 57: case 58: SetResult(1); return; // _SC_NPROCESSORS_CONF/_ONLN
+            default: SetResult(0); return;
+        }
+    });
+
+    // ── mmap / munmap ───────────────────────────────────────────────────────────
+    // Catalina CoreFP mmap()s its scratch/working buffers instead of malloc()ing
+    // them (then memset_chk's the region). The default stub returned 0, so the
+    // memset wrote through a null pointer → UC_ERR_WRITE_UNMAPPED. Back the
+    // mapping with the guest heap: HeapAlloc hands out zero-filled, already-mapped
+    // RW memory, which satisfies MAP_ANON's zero-fill contract for free. A
+    // file-backed mapping (fd == CoreFP.icxs) is materialised by copying the blob.
+    //   mmap(addr, len, prot, flags, fd, offset)
+    AddAliases({"_mmap", "_mmap$UNIX2003"}, [this]() {
+        uint64_t len = Arg(1);
+        int      fd  = static_cast<int>(static_cast<int32_t>(Arg(4)));
+        uint64_t off = Arg(5);
+        if (len == 0 || len > kMaxGuestTransfer) { SetResult(UINT64_MAX); return; } // MAP_FAILED
+        uint64_t addr = HeapAlloc(len);
+        if (fd == static_cast<int>(kCoreFPFile) && !icxs_.empty()) {
+            size_t avail = off < icxs_.size() ? icxs_.size() - static_cast<size_t>(off) : 0;
+            size_t n     = std::min<size_t>(avail, static_cast<size_t>(len));
+            if (n) GuestWrite(addr, icxs_.data() + static_cast<size_t>(off), n);
+        }
+        SetResult(addr);
+    });
+    // Free only exact mmap() allocations; tolerate partial/unknown unmaps so a
+    // sub-range munmap can't throw "free unknown pointer".
+    AddAliases({"_munmap", "_munmap$UNIX2003"}, [this]() {
+        uint64_t addr = Arg(0);
+        if (allocations_.count(addr)) HeapFree(addr);
+        SetResult(0);
+    });
+
+    // ── NSVersionOfRunTimeLibrary ───────────────────────────────────────────────
+    // Returns a dylib's Mach-O current_version (major<<16|minor<<8|patch), or -1 if
+    // not loaded. AMS version-gates on it (e.g. cmp eax, 0x04E40000 == 1252.0.0).
+    // Log which library is queried so we can decide what version to report; return
+    // 0 for now (conservative "old" branch — kbsync works on it).
+    AddFunction("_NSVersionOfRunTimeLibrary", [this]() {
+        std::string name = GuestReadCString(Arg(0));
+        // DELIBERATELY report 0 (old), NOT the real Catalina libSystem 1281.100.1.
+        // AMS gates on "System" >= 0x04E40000 (1252 ≈ 10.13): the modern branch
+        // talks to a daemon via Mach IPC (mig_get_reply_port / voucher_mach_msg_set
+        // / mach_msg), which we don't emulate off-device. Reporting an old version
+        // forces the in-process path — the one on which kbsync/SAP actually work.
+        if (traceUnknown_)
+            std::fprintf(stderr, "[nsver] NSVersionOfRunTimeLibrary(\"%s\") -> 0 (force in-process)\n",
+                         name.c_str());
+        SetResult(0);
+    });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -757,8 +911,20 @@ void SapShims::RegisterFileServices() {
         std::string raw  = GuestReadCString(Arg(0));
         uint32_t    flag = static_cast<uint32_t>(Arg(1));
 
-        if (raw == kIcxsPath) {
+        // Serve the CoreFP.icxs credential blob regardless of the relative path
+        // the loader uses: 10.9 CoreFP opens "./../CoreFP.icxs", Catalina CoreFP
+        // opens "./CoreFP.icxs". Match on the basename so both hit the in-memory
+        // blob (fd = kCoreFPFile) instead of falling through to the VFS → ENOENT.
+        auto isIcxs = [](const std::string& s) {
+            static const std::string suf = "CoreFP.icxs";
+            return s.size() >= suf.size() &&
+                   s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+        };
+        if (raw == kIcxsPath || isIcxs(raw)) {
             icxsOffset_ = 0;
+            if (traceUnknown_)
+                std::fprintf(stderr, "[icxs] open(%s) -> fd %llu, blob %zu bytes\n",
+                             raw.c_str(), (unsigned long long)kCoreFPFile, icxs_.size());
             SetResult(kCoreFPFile);
             return;
         }
@@ -788,6 +954,9 @@ void SapShims::RegisterFileServices() {
             size_t rem   = icxs_.size() - icxsOffset_;
             size_t nread = std::min(rem, static_cast<size_t>(req));
             if (nread) GuestWrite(buf, icxs_.data() + icxsOffset_, nread);
+            if (traceUnknown_)
+                std::fprintf(stderr, "[icxs] read req=%llu off=%zu -> %zu (rem now %zu)\n",
+                             (unsigned long long)req, icxsOffset_, nread, rem - nread);
             icxsOffset_ += nread;
             SetResult(nread);
             return;
@@ -937,266 +1106,3 @@ void SapShims::RegisterFileServices() {
     AddAliases({"_FSGetCatalogInfo", "_FSSetCatalogInfo"}, [this]() { SetResult(0); });
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  SapMachine::Create
-// ═══════════════════════════════════════════════════════════════════════════
-
-std::unique_ptr<SapMachine> SapMachine::Create(
-    std::vector<uint8_t> coreFP,
-    std::vector<uint8_t> commerceCore,
-    std::vector<uint8_t> commerceKit,
-    std::vector<uint8_t> coreFPIcxs,
-    std::vector<uint8_t> hardwareID)
-{
-    auto m = std::unique_ptr<SapMachine>(new SapMachine());
-
-    // 1. Open Unicorn x86-64
-    UC_CHECK(uc_open(UC_ARCH_X86, UC_MODE_64, &m->uc_), "uc_open");
-
-    // 2. Map fixed regions (same layout as machine.go)
-    for (auto [addr, size] : std::initializer_list<std::pair<uint64_t,uint64_t>>{
-        { kReturnAddr,  kPageSize    },
-        { kScratchBase, kScratchSize },
-        { kHeapBase,    kHeapSize    },
-        { kStackBase,   kStackSize   },
-    }) UC_CHECK(uc_mem_map(m->uc_, addr, size, UC_PROT_ALL), "uc_mem_map region");
-
-    // HLT at returnAddress — acts as stop sentinel
-    uint8_t hlt = 0xF4;
-    UC_CHECK(uc_mem_write(m->uc_, kReturnAddr, &hlt, 1), "write HLT");
-
-    // 3. Parse images
-    auto imgCoreFP       = MachImage::Open("CoreFP",       std::move(coreFP));
-    auto imgCommerceCore = MachImage::Open("CommerceCore", std::move(commerceCore));
-    auto imgCommerceKit  = MachImage::Open("CommerceKit",  std::move(commerceKit));
-
-    // 4. Collect CoreFP real exports (the 6 obfuscated names + get_mac_address)
-    static const char* kCoreFPExportNames[] = {
-        "_WIn9UJ86JKdV4dM", "_X46O5IeS",    "_YlCJ3lg",
-        "_dku592fbFAj",     "_fdjkDSAFjklaf2s", "_lxpgvVMLd0S7uRl",
-    };
-    std::unordered_map<std::string, uint64_t> coreFPExports;
-    for (const char* n : kCoreFPExportNames) {
-        try { coreFPExports[n] = imgCoreFP->Export(n, kCoreFPBase); } catch (...) {}
-    }
-    try { coreFPExports["_get_mac_address"] = imgCommerceCore->Export("_get_mac_address", kCommerceBase); }
-    catch (...) {}
-
-    // 5. Create shims — pass hardwareID so _get_mac_address shim returns correct MAC
-    // (extracted from coreFPExports indirectly via the config passed to Create)
-    // We extract it from the resolver closure capture below after shims init.
-    m->shims_ = std::make_unique<SapShims>(m->uc_, std::move(coreFPExports), std::move(coreFPIcxs));
-    m->shims_->SetHeap(kHeapBase, kHeapSize);
-
-    // 6. Resolver: shims first, then cross-image
-    auto resolver = [&](std::string_view name) -> uint64_t {
-        return m->shims_->Resolve(name);
-    };
-
-    // 7. Relocate all images
-    imgCoreFP      ->Relocate(kCoreFPBase,   resolver);
-    imgCommerceCore->Relocate(kCommerceBase, resolver);
-    imgCommerceKit ->Relocate(kKitBase,      resolver);
-
-    // 8. Load into Unicorn memory
-    imgCoreFP      ->Load(m->uc_);
-    imgCommerceCore->Load(m->uc_);
-    imgCommerceKit ->Load(m->uc_);
-
-    // 9. Resolve CommerceKit entry points
-    m->entry_.initialize = imgCommerceKit->Export("_cp2g1b9ro",   kKitBase);
-    m->entry_.exchange   = imgCommerceKit->Export("_Mib5yocT",    kKitBase);
-    m->entry_.sign       = imgCommerceKit->Export("_Fc3vhtJDvr",  kKitBase);
-    m->entry_.teardown   = imgCommerceKit->Export("_IPaI1oem5iL", kKitBase);
-    m->entry_.dispose    = imgCommerceKit->Export("_jEHf8Xzsv8K", kKitBase);
-
-    return m;
-}
-
-SapMachine::~SapMachine() {
-    shims_.reset();
-    if (uc_) uc_close(uc_);
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-//  Invoke — x86-64 SysV ABI call into guest
-// ═══════════════════════════════════════════════════════════════════════════
-
-uint64_t SapMachine::Invoke(uint64_t fn, std::initializer_list<uint64_t> args) {
-    if (!fn) throw std::runtime_error("SAP entry point is zero");
-
-    shims_->BeforeInvoke();
-
-    // Write register args
-    int ri = 0;
-    for (uint64_t a : args)
-        if (ri < 6) UC_CHECK(uc_reg_write(uc_, kArgRegs[ri++], &a), "write arg reg");
-
-    // Stack: align RSP to 16n+8 (as if after a CALL), push return address
-    int extra = std::max(0, static_cast<int>(args.size()) - 6);
-    uint64_t rsp = kStackEnd - uint64_t(extra + 1) * 8;
-    if (rsp % 16 != 8) rsp -= 8;
-
-    UC_CHECK(uc_mem_write(uc_, rsp, &kReturnAddr, 8), "push return addr");
-
-    // Push extra stack args (rarely needed for our ≤8 arg entry points)
-    {
-        int si = 0;
-        for (uint64_t a : args) {
-            if (si++ < 6) continue;
-            uint64_t slot = rsp + 8 + uint64_t(si - 7) * 8;
-            UC_CHECK(uc_mem_write(uc_, slot, &a, 8), "push stack arg");
-        }
-    }
-
-    UC_CHECK(uc_reg_write(uc_, UC_X86_REG_RSP, &rsp), "write RSP");
-
-    // StartBounded: emulation stops when IP == kReturnAddr.
-    // Timeout in microseconds. FairPlay's obfuscated global-context init alone
-    // runs ~15 s even on a fast native Unicorn build; on a slower host (e.g. a
-    // Windows Unicorn) it can take well over a minute. 60 s was too tight and
-    // aborted a still-running call with "agent stopped". 5 min leaves headroom
-    // while still catching a genuine runaway.
-    static constexpr uint64_t kTimeoutUs = 300'000'000ULL;
-    uc_err err = uc_emu_start(uc_, fn, kReturnAddr, kTimeoutUs, 0);
-
-    if (err != UC_ERR_OK) {
-        if (shims_->HasFault())
-            throw std::runtime_error(shims_->TakeFault());
-        throw std::runtime_error(ipt::format("uc_emu_start: {}", uc_strerror(err)));
-    }
-
-    if (shims_->HasFault())
-        throw std::runtime_error(shims_->TakeFault());
-
-    uint64_t rip = 0;
-    UC_CHECK(uc_reg_read(uc_, UC_X86_REG_RIP, &rip), "read RIP");
-    if (rip != kReturnAddr)
-        throw std::runtime_error(ipt::format("guest stopped at {:#x}, expected {:#x}", rip, kReturnAddr));
-
-    uint64_t rax = 0;
-    UC_CHECK(uc_reg_read(uc_, UC_X86_REG_RAX, &rax), "read RAX");
-    return rax;
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-//  Scratch helpers (clearScratch zeroes memory matching Go)
-// ═══════════════════════════════════════════════════════════════════════════
-
-uint64_t SapMachine::Scratch(const void* data, uint64_t len) {
-    uint64_t reserved = AlignUp(std::max(len, uint64_t(1)), 16);
-    if (scratchCursor_ + reserved > kScratchSize)
-        throw std::runtime_error("scratch exhausted");
-
-    uint64_t addr = kScratchBase + scratchCursor_;
-    scratchCursor_ += reserved;
-
-    if (data && len) UC_CHECK(uc_mem_write(uc_, addr, data, len),      "scratch write");
-    else if (len)    { std::vector<uint8_t> z(len,0); UC_CHECK(uc_mem_write(uc_, addr, z.data(), len), "scratch zero"); }
-    return addr;
-}
-
-void SapMachine::ClearScratch() {
-    if (scratchCursor_) {
-        std::vector<uint8_t> z(scratchCursor_, 0);
-        uc_mem_write(uc_, kScratchBase, z.data(), scratchCursor_);
-    }
-    scratchCursor_ = 0;
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-//  SAP Protocol
-// ═══════════════════════════════════════════════════════════════════════════
-
-/*static*/ std::vector<uint8_t> SapMachine::HardwareBlock(std::span<const uint8_t> id) {
-    if (id.empty() || id.size() > 20)
-        throw std::runtime_error("hardware ID must be 1-20 bytes");
-    std::vector<uint8_t> block(24, 0);
-    uint32_t sz = static_cast<uint32_t>(id.size());
-    std::memcpy(block.data(),     &sz,       4);
-    std::memcpy(block.data() + 4, id.data(), id.size());
-    return block;
-}
-
-uint64_t SapMachine::GuestRead64(uint64_t addr) {
-    uint64_t v = 0; UC_CHECK(uc_mem_read(uc_, addr, &v, 8), "r64"); return v;
-}
-uint32_t SapMachine::GuestRead32(uint64_t addr) {
-    uint32_t v = 0; UC_CHECK(uc_mem_read(uc_, addr, &v, 4), "r32"); return v;
-}
-
-std::vector<uint8_t> SapMachine::ConsumeOutput(uint64_t ptrFld, uint64_t lenFld) {
-    uint64_t ptr = GuestRead64(ptrFld);
-    uint64_t len = GuestRead64(lenFld);
-    std::vector<uint8_t> out;
-    if (ptr && len) {
-        out.resize(len);
-        UC_CHECK(uc_mem_read(uc_, ptr, out.data(), len), "read output");
-    }
-    if (ptr) {
-        int32_t st = static_cast<int32_t>(Invoke(entry_.dispose, { ptr }));
-        (void)st; // non-fatal if dispose fails
-    }
-    return out;
-}
-
-uint64_t SapMachine::Initialize(std::span<const uint8_t> hwID) {
-    auto hw = HardwareBlock(hwID);
-    BeginCall();
-    uint64_t ctxFld = Scratch(8);
-    uint64_t hwAddr = Scratch(hw.data(), hw.size());
-    int32_t  status = static_cast<int32_t>(Invoke(entry_.initialize, { ctxFld, hwAddr }));
-    uint64_t ctx    = GuestRead64(ctxFld);
-    ClearScratch();
-    if (status != 0) throw std::runtime_error(ipt::format("Initialize returned {}", status));
-    if (!ctx) throw std::runtime_error("Initialize returned null context");
-    return ctx;
-}
-
-std::pair<std::vector<uint8_t>, int32_t>
-SapMachine::Exchange(uint32_t version, std::span<const uint8_t> hwID,
-                     uint64_t ctx, std::span<const uint8_t> input) {
-    auto hw = HardwareBlock(hwID);
-    BeginCall();
-    uint64_t hwAddr    = Scratch(hw.data(), hw.size());
-    uint64_t inAddr    = Scratch(input.data(), input.size());
-    uint64_t outPtrFld = Scratch(8);
-    uint64_t outLenFld = Scratch(8);
-    uint64_t resFld    = Scratch(4);
-
-    int32_t status = static_cast<int32_t>(Invoke(entry_.exchange, {
-        uint64_t(version), hwAddr, ctx,
-        inAddr, uint64_t(input.size()),
-        outPtrFld, outLenFld, resFld
-    }));
-    if (status != 0) { ClearScratch(); throw std::runtime_error(ipt::format("Exchange returned {}", status)); }
-
-    auto out = ConsumeOutput(outPtrFld, outLenFld);
-    int32_t result = static_cast<int32_t>(GuestRead32(resFld));
-    ClearScratch();
-    return { std::move(out), result };
-}
-
-std::vector<uint8_t> SapMachine::Sign(uint64_t ctx, std::span<const uint8_t> input) {
-    BeginCall();
-    uint64_t inAddr    = Scratch(input.data(), input.size());
-    uint64_t outPtrFld = Scratch(8);
-    uint64_t outLenFld = Scratch(8);
-
-    int32_t status = static_cast<int32_t>(Invoke(entry_.sign, {
-        ctx, inAddr, uint64_t(input.size()), outPtrFld, outLenFld
-    }));
-    if (status != 0) { ClearScratch(); throw std::runtime_error(ipt::format("Sign returned {}", status)); }
-
-    auto sig = ConsumeOutput(outPtrFld, outLenFld);
-    ClearScratch();
-    if (sig.empty()) throw std::runtime_error("Sign returned empty signature");
-    return sig;
-}
-
-void SapMachine::Teardown(uint64_t ctx) {
-    BeginCall();
-    int32_t st = static_cast<int32_t>(Invoke(entry_.teardown, { ctx }));
-    ClearScratch();
-    if (st != 0) throw std::runtime_error(ipt::format("Teardown returned {}", st));
-}

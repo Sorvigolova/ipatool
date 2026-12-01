@@ -2,7 +2,7 @@
 // device_mac.h — the hardware MAC address that identifies this machine to Apple.
 //
 // Every App Store request carries a GUID derived from this address, and the
-// SAP / StoreAgent emulation is seeded with the same bytes. It must therefore be:
+// SAP / crypto-engine emulation is seeded with the same bytes. It must therefore be:
 //   * the REAL address of a PHYSICAL network adapter — never a placeholder
 //     (macOS 27 hands 02:00:00:00:00:00 to getifaddrs() callers launched from
 //     pwsh, so every such user would share GUID 020000000000);

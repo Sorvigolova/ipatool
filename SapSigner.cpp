@@ -390,10 +390,7 @@ static std::vector<uint8_t> ExchangeSetup(ISapHttpClient& http,
 
 std::unique_ptr<SapSigner> SapSigner::Create(
     const Config&        config,
-    std::vector<uint8_t> coreFP,
-    std::vector<uint8_t> commerceCore,
-    std::vector<uint8_t> commerceKit,
-    std::vector<uint8_t> coreFPIcxs,
+    CryptoEngine&        engine,
     ISapHttpClient*      httpClient)
 {
     // Validate config
@@ -413,19 +410,17 @@ std::unique_ptr<SapSigner> SapSigner::Create(
         httpClient = ownedHttp.get();
     }
 
-    // 1. Start the emulated Apple SAP runtime
-    auto machine = SapMachine::Create(std::move(coreFP), std::move(commerceCore),
-                                       std::move(commerceKit), std::move(coreFPIcxs),
-                                       config.hardwareID); // _get_mac_address shim
+    // 1. Use the shared engine (AppStore's FairPlay/ADI CryptoEngine). The SAP
+    //    workers live in the same AMS agent, so no second emulator is spun up.
 
     // 2. Initialize SAP context
-    uint64_t ctx = machine->Initialize(config.hardwareID);
+    uint64_t ctx = engine.Initialize(config.hardwareID);
 
     // 3. Fetch Apple's SAP certificate from CertificateURL
     auto cert = FetchCertificate(*httpClient, config.certificateURL);
 
-    // 4. First Exchange: machine → request bytes, state must be 1
-    auto [request, state1] = machine->Exchange(config.version, config.hardwareID, ctx, cert);
+    // 4. First Exchange: engine → request bytes, state must be 1
+    auto [request, state1] = engine.Exchange(config.version, config.hardwareID, ctx, cert);
     if (state1 != 1)
         throw std::runtime_error(ipt::format("SAP setup entered unexpected state {}", state1));
     if (request.empty())
@@ -435,13 +430,13 @@ std::unique_ptr<SapSigner> SapSigner::Create(
     auto reply = ExchangeSetup(*httpClient, config.setupURL, request);
 
     // 6. Second Exchange: complete handshake, state must be 0
-    auto [_, state2] = machine->Exchange(config.version, config.hardwareID, ctx, reply);
+    auto [_, state2] = engine.Exchange(config.version, config.hardwareID, ctx, reply);
     if (state2 != 0)
         throw std::runtime_error(ipt::format("SAP setup completed in unexpected state {}", state2));
 
-    // 7. All good — build the signer
+    // 7. All good — build the signer (holds a non-owning pointer to the engine)
     auto s       = std::unique_ptr<SapSigner>(new SapSigner());
-    s->machine_  = std::move(machine);
+    s->machine_  = &engine;
     s->sapCtx_   = ctx;
     s->hardware_ = config.hardwareID;
     return s;
@@ -461,7 +456,7 @@ void SapSigner::Close() {
     }
     // Zero out hardware ID
     std::fill(hardware_.begin(), hardware_.end(), uint8_t(0));
-    machine_.reset();
+    machine_ = nullptr;   // non-owning: AppStore keeps the engine alive
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -515,8 +510,8 @@ std::vector<uint8_t> SapSigner::HardwareIDFromMAC(std::string_view mac) {
 }
 
 std::vector<uint8_t> SapSigner::LocalHardwareID() {
-    // Same source as the request GUID (device_mac.cpp), so the StoreAgent /
-    // SAP hardware ID always matches the GUID Apple sees. Empty on failure;
+    // Same source as the request GUID (device_mac.cpp), so the SAP hardware ID
+    // always matches the GUID Apple sees. Empty on failure;
     // callers treat that as an error.
     try {
         return device_mac_address();

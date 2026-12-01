@@ -4,8 +4,14 @@ cmake_minimum_required(VERSION 3.20)
 option(STATIC_BUILD "Build a static binary (Linux, macOS, and Windows)" OFF)
 
 if(STATIC_BUILD AND WIN32)
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" CACHE STRING "")
-    message(STATUS "MSVC static CRT (MultiThreaded /MT) selected")
+    # Always the static RELEASE CRT (/MT), in Debug too. The third-party deps
+    # (mbedtls/unicorn/curl via ExternalProject) are always built Release (/MT),
+    # so a Debug app on /MTd would drag in the release libcmt and fail to resolve
+    # the debug-heap symbols (_malloc_dbg, _CrtDbgReport, …) its debug STL needs.
+    # Matching /MT in both configs lets Debug link; it still builds unoptimised
+    # with /Zi debug info, only without the debug-CRT heap tracking.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING "")
+    message(STATUS "MSVC static CRT (MultiThreaded /MT, both configs) selected")
     # Must be set before find_package so vcpkg resolves static libraries
     if(NOT DEFINED VCPKG_TARGET_TRIPLET)
         set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "vcpkg triplet")
@@ -19,7 +25,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # MinGW (Ninja/Makefiles) needs the RC language enabled explicitly to compile
-# sap_resources.rc via windres; the VS generator handles .rc on its own.
+# binary_resources.rc via windres; the VS generator handles .rc on its own.
 if(MINGW)
     enable_language(RC)
 endif()
@@ -549,6 +555,18 @@ if(STATIC_BUILD AND MINGW)
     message(STATUS "MinGW static build: will build libunicorn.a from source")
 endif()
 
+# MSVC: build unicorn from source too (x86-only), instead of the vcpkg package.
+# vcpkg ships all ~16 QEMU targets (huge) and we only emulate x86; a from-source
+# single-arch Release build is far smaller, removes the vcpkg dependency, and in
+# practice runs FASTER than the vcpkg package (kbsync/SAP emulation measurably
+# quicker — the lean /O2 x86 build + the asm setjmp/longjmp wrapper win out; the
+# feared "no computed goto" MSVC-TCG penalty did not materialise).
+if(MSVC)
+    unset(UNICORN_LIBRARY CACHE)
+    unset(UNICORN_INCLUDE_DIR CACHE)
+    message(STATUS "MSVC: will build unicorn from source (x86 only) instead of vcpkg")
+endif()
+
 if(UNICORN_LIBRARY AND UNICORN_INCLUDE_DIR)
     message(STATUS "Unicorn Engine: ${UNICORN_LIBRARY}")
     message(STATUS "Unicorn headers: ${UNICORN_INCLUDE_DIR}")
@@ -635,9 +653,13 @@ echo \"unicorn patched: crc32c.c.o removed, crc32c stub added\"
         COMMENT "Patching libunicorn.a: replacing crc32c.c.o with clean stub"
     )
     message(STATUS "Unicorn will be built as static lib: ${UNICORN_LIBRARY}")
-elseif(NOT WIN32 OR MINGW)
-    # Linux / MinGW-w64: build from source with the same GCC toolchain (fast TCG,
-    # unlike an MSVC-built Unicorn). Static x86-only lib, ~30s.
+elseif(NOT WIN32 OR MINGW OR MSVC)
+    # Linux / MinGW-w64: build from source with the same GCC toolchain (fast TCG).
+    # MSVC: also built from source here (x86-only, self-contained, no vcpkg) — far
+    # smaller than the vcpkg package and, in practice, faster (see the MSVC note
+    # above). The MinGW os-win32.h setjmp patch below is a no-op under MSVC (its
+    # branch isn't the one MSVC compiles); the from-source unicorn also has no
+    # zlib-crc32 clash, so the MSVC link needs no /FORCE:MULTIPLE.
     message(STATUS "System Unicorn not found — building from source (x86 only, ~30s)")
     include(FetchContent)
     FetchContent_Declare(
@@ -726,11 +748,11 @@ add_executable(ipatool
     aes.cpp
     # SAP signing (v2.4.0+): Unicorn-based Apple dylib emulator
     MachImage.cpp
-    SapMachine.cpp
+    ShimRuntime.cpp
     SapSigner.cpp
-    StoreAgentMachine.cpp
-    # Windows resources (SAP assets embedded in EXE)
-    $<$<PLATFORM_ID:Windows>:sap_resources.rc>
+    CryptoEngine.cpp
+    # Windows resources (binary assets embedded in EXE)
+    $<$<PLATFORM_ID:Windows>:binary_resources.rc>
     # Headers
     appstore.h
     device_mac.h
@@ -742,9 +764,14 @@ add_executable(ipatool
     sha2.h
     aes.h
     MachImage.h
-    SapMachine.h
+    ShimRuntime.h
     SapSigner.h
-    StoreAgentMachine.h
+    CryptoEngine.h
+    # Misc / support headers
+    compat_format.h
+    path_utf8.h
+    binary_resources.h
+    binary_embedded_assets.h
 )
 
 target_include_directories(ipatool PRIVATE
@@ -756,13 +783,13 @@ if(UNICORN_NEEDS_EXTERNAL_BUILD)
     add_dependencies(ipatool unicorn_static_build)
 endif()
 
-# ── SAP asset embedding ───────────────────────────────────────────────────────
+# ── Binary asset embedding ───────────────────────────────────────────────────────
 # Linux:   objcopy --input binary → ELF .o with _binary_<name>_start symbols
 # macOS:   CMake-generated .S assembly with .incbin → Mach-O .o (same symbols)
 # Windows: .rc RCDATA (already handled above)
-# Fallback (any platform): load from sap_assets/ directory at runtime
+# Fallback (any platform): load from binary_assets/ directory at runtime
 
-set(_SAP_ASSETS CoreFP CommerceCore CommerceKit "CoreFP.icxs" storeagent CoreADI)
+set(_BINARY_ASSETS CoreFP "CoreFP.icxs" CoreADI AppleMediaServices)
 
 if(NOT WIN32)
     if(APPLE)
@@ -772,15 +799,15 @@ if(NOT WIN32)
         # Mach-O symbol convention: C `_binary_X_start` → asm `__binary_X_start`
         # (compiler adds one underscore, so we write two in asm).
         enable_language(ASM)   # needed to compile .S assembly files
-        set(_SAP_OBJS "")
-        foreach(_ASSET ${_SAP_ASSETS})
+        set(_BINARY_OBJS "")
+        foreach(_ASSET ${_BINARY_ASSETS})
             string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _SYM ${_ASSET})
-            set(_ASM "${CMAKE_BINARY_DIR}/sap_asset_${_SYM}.S")
-            set(_SRC "${CMAKE_CURRENT_SOURCE_DIR}/sap_assets/${_ASSET}")
+            set(_ASM "${CMAKE_BINARY_DIR}/binary_asset_${_SYM}.S")
+            set(_SRC "${CMAKE_CURRENT_SOURCE_DIR}/binary_assets/${_ASSET}")
 
             # Write the assembly file at configure time using configure_file trick
             # to handle the path properly (avoids CMake quoting issues with .incbin)
-            set(_ASM_CONTENT ".section __DATA,__sap_assets
+            set(_ASM_CONTENT ".section __DATA,__binary_assets
 .global __binary_${_SYM}_start
 __binary_${_SYM}_start:
     .incbin \"${_SRC}\"
@@ -788,17 +815,17 @@ __binary_${_SYM}_end:
 .global __binary_${_SYM}_end
 ")
             file(WRITE "${_ASM}" "${_ASM_CONTENT}")
-            list(APPEND _SAP_OBJS ${_ASM})
+            list(APPEND _BINARY_OBJS ${_ASM})
         endforeach()
 
-        target_sources(ipatool PRIVATE ${_SAP_OBJS})
-        target_compile_definitions(ipatool PRIVATE SAP_ASSETS_EMBEDDED=1)
-        message(STATUS "SAP assets: embedding via .incbin assembly (macOS)")
+        target_sources(ipatool PRIVATE ${_BINARY_OBJS})
+        target_compile_definitions(ipatool PRIVATE BINARY_ASSETS_EMBEDDED=1)
+        message(STATUS "Binary assets: embedding via .incbin assembly (macOS)")
 
     else()
         # ── Linux: objcopy --input binary ────────────────────────────────────
         find_program(OBJCOPY_CMD NAMES objcopy
-                     DOC "objcopy for embedding SAP binary assets")
+                     DOC "objcopy for embedding Apple binary assets")
 
         if(OBJCOPY_CMD)
             if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
@@ -812,11 +839,11 @@ __binary_${_SYM}_end:
                 set(_OC_ARCH "i386:x86-64")
             endif()
 
-            set(_SAP_OBJS "")
-            foreach(_ASSET ${_SAP_ASSETS})
+            set(_BINARY_OBJS "")
+            foreach(_ASSET ${_BINARY_ASSETS})
                 string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _SYM ${_ASSET})
-                set(_OBJ "${CMAKE_BINARY_DIR}/sap_asset_${_SYM}.o")
-                set(_SRC "${CMAKE_CURRENT_SOURCE_DIR}/sap_assets/${_ASSET}")
+                set(_OBJ "${CMAKE_BINARY_DIR}/binary_asset_${_SYM}.o")
+                set(_SRC "${CMAKE_CURRENT_SOURCE_DIR}/binary_assets/${_ASSET}")
 
                 add_custom_command(
                     OUTPUT  ${_OBJ}
@@ -826,19 +853,19 @@ __binary_${_SYM}_end:
                             --binary-architecture ${_OC_ARCH}
                             ${_ASSET}
                             ${_OBJ}
-                    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/sap_assets"
+                    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/binary_assets"
                     DEPENDS ${_SRC}
-                    COMMENT "Embedding SAP asset: ${_ASSET}"
+                    COMMENT "Embedding binary asset: ${_ASSET}"
                     VERBATIM
                 )
-                list(APPEND _SAP_OBJS ${_OBJ})
+                list(APPEND _BINARY_OBJS ${_OBJ})
             endforeach()
 
-            target_sources(ipatool PRIVATE ${_SAP_OBJS})
-            target_compile_definitions(ipatool PRIVATE SAP_ASSETS_EMBEDDED=1)
-            message(STATUS "SAP assets: embedding via objcopy (Linux)")
+            target_sources(ipatool PRIVATE ${_BINARY_OBJS})
+            target_compile_definitions(ipatool PRIVATE BINARY_ASSETS_EMBEDDED=1)
+            message(STATUS "Binary assets: embedding via objcopy (Linux)")
         else()
-            message(STATUS "SAP assets: objcopy not found — will load from sap_assets/ at runtime")
+            message(STATUS "Binary assets: objcopy not found — will load from binary_assets/ at runtime")
         endif()
     endif()
 endif()
@@ -1045,20 +1072,13 @@ if(WIN32)
         $<$<CONFIG:Release>:/DEBUG:NONE /OPT:REF /OPT:ICF /LTCG>
     )
 
-    # ── Linker fixes for static build ─────────────────────────────────────────
-    # /FORCE:MULTIPLE  — unicorn.lib bundles its own zlib (crc32c.c), which
-    #                    conflicts with the project's zlib.lib. Both crc32
-    #                    implementations are equivalent; pick one and continue.
-    # /NODEFAULTLIB:LIBCMTD — exclude debug CRT that unicorn.lib may pull in
-    #                         when linking a Release static build.
-    # ── unicorn.lib bundles its own zlib (crc32c.c.obj) — conflicts with zlib.lib ──
-    # /FORCE:MULTIPLE picks one definition and continues; LNK4088 appears but
-    # the exe IS functional — it's a known false alarm for duplicate-symbol /FORCE.
-    # See: https://learn.microsoft.com/en-us/cpp/build/reference/force-force-file-output
+    # ── unicorn link (MSVC) ───────────────────────────────────────────────────
+    # UNICORN_LIBRARY is the from-source `unicorn` target (built above). Unlike the
+    # old vcpkg package, this single-arch build does NOT bundle zlib's crc32 (only
+    # QEMU's util/crc32c.c, which exports crc32c), so there is no clash with
+    # zs.lib's crc32 — the link is clean, and /FORCE:MULTIPLE / LNK4088 are gone.
     target_link_libraries(ipatool PRIVATE "${UNICORN_LIBRARY}")
     target_link_options(ipatool PRIVATE
-        /FORCE:MULTIPLE
-        /IGNORE:4006           # suppress the "already defined" noise
         /NODEFAULTLIB:LIBCMTD  # exclude debug CRT from Release build
     )
 
@@ -1156,7 +1176,7 @@ endif()
 # has no `strip`. Only Release is stripped, so Debug/RelWithDebInfo keep symbols.
 # On macOS, stripping invalidates the linker's ad-hoc code signature — mandatory
 # on Apple silicon, where a modified unsigned binary is killed on launch — so the
-# strip is followed by an ad-hoc re-sign (`codesign --sign -`). The embedded SAP
+# strip is followed by an ad-hoc re-sign (`codesign --sign -`). The embedded binary
 # asset sections are resolved at static-link time, so dropping the symbol table
 # afterwards is safe. Disable with -DSTRIP_BINARY=OFF.
 option(STRIP_BINARY "Strip the release executable after linking" ON)

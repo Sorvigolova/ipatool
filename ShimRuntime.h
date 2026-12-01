@@ -116,7 +116,7 @@ private:
     struct Alloc { uint64_t guestAddr; size_t size; };
 
 public:
-    // Called by SapMachine to give us access to the heap region.
+    // Called by CryptoEngine to give us access to the heap region.
     void SetHeap(uint64_t heapBase, uint64_t heapSize);
 
 private:
@@ -204,101 +204,4 @@ private:
     bool traceUnknown_ = false;
 
     std::string fault_;
-};
-
-
-// ─────────────────────────────────────────────────────────────────────────────
-//  SapMachine
-//
-//  Complete emulated runtime for Apple's SAP (Secure Action Protocol).
-//  Loads CoreFP + CommerceCore + CommerceKit into Unicorn x86-64, wires the
-//  shim layer, and exposes the four SAP operations.
-//
-//  Typical usage:
-//      auto m = SapMachine::Create(coreFP, commerceCore, commerceKit, icxs);
-//      uint64_t ctx = m->Initialize(hardwareID);
-//      auto [req, state] = m->Exchange(version, hardwareID, ctx, cert);
-//      // state must be 1 after first exchange, 0 after second
-//      auto [_, state2] = m->Exchange(version, hardwareID, ctx, serverReply);
-//      auto sig = m->Sign(ctx, requestBody);
-//      m->Teardown(ctx);
-// ─────────────────────────────────────────────────────────────────────────────
-class SapMachine {
-public:
-    static std::unique_ptr<SapMachine> Create(
-        std::vector<uint8_t> coreFP,
-        std::vector<uint8_t> commerceCore,
-        std::vector<uint8_t> commerceKit,
-        std::vector<uint8_t> coreFPIcxs,
-        std::vector<uint8_t> hardwareID = {}); // used for _get_mac_address shim
-
-    ~SapMachine();
-
-    // SAP protocol operations — match the Go Machine API exactly.
-    uint64_t              Initialize(std::span<const uint8_t> hardwareID);
-    std::pair<std::vector<uint8_t>, int32_t>
-                          Exchange(uint32_t version,
-                                   std::span<const uint8_t> hardwareID,
-                                   uint64_t ctx,
-                                   std::span<const uint8_t> input);
-    std::vector<uint8_t>  Sign(uint64_t ctx, std::span<const uint8_t> input);
-    void                  Teardown(uint64_t ctx);
-
-private:
-    SapMachine() = default;
-
-    // ── guest address space ───────────────────────────────────────────────────
-    static constexpr uint64_t kReturnAddr  = 0x0000000100000000ULL;
-    static constexpr uint64_t kCoreFPBase  = 0x0000100000000000ULL;
-    static constexpr uint64_t kCommerceBase= 0x0000100040000000ULL;
-    static constexpr uint64_t kKitBase     = 0x0000100080000000ULL;
-    static constexpr uint64_t kScratchBase = 0x0000300000000000ULL;
-    static constexpr uint64_t kScratchSize = uint64_t(32) << 20; // 32 MB
-    static constexpr uint64_t kHeapBase    = 0x0000400000000000ULL;
-    static constexpr uint64_t kHeapSize    = uint64_t(64) << 20; // 64 MB
-    static constexpr uint64_t kStackBase   = 0x0000500000000000ULL;
-    static constexpr uint64_t kStackSize   = uint64_t(8)  << 20; //  8 MB
-    static constexpr uint64_t kStackEnd    = kStackBase + kStackSize;
-    static constexpr uint64_t kPageSize    = 0x1000;
-
-    // ── SAP CommerceKit entry points ──────────────────────────────────────────
-    struct EntryPoints {
-        uint64_t initialize = 0; // _cp2g1b9ro
-        uint64_t exchange   = 0; // _Mib5yocT
-        uint64_t sign       = 0; // _Fc3vhtJDvr
-        uint64_t teardown   = 0; // _IPaI1oem5iL
-        uint64_t dispose    = 0; // _jEHf8Xzsv8K
-    } entry_;
-
-    // ── invoke helpers ────────────────────────────────────────────────────────
-    static constexpr uint64_t kTimeout = 60'000; // ms, matches Go sapGuestTimeout
-
-    // Invoke guest function with up to 8 args; returns RAX.
-    uint64_t Invoke(uint64_t fn, std::initializer_list<uint64_t> args);
-
-    // Scratch space (reset before each top-level call)
-    uint64_t scratchCursor_ = 0;
-    void     BeginCall()  { scratchCursor_ = 0; }
-
-    // Allocate len bytes in scratch, optionally pre-fill with data.
-    // Returns guest address.
-    uint64_t Scratch(const void* data, uint64_t len);
-    uint64_t Scratch(uint64_t len) { return Scratch(nullptr, len); }
-    void     ClearScratch();
-
-    // Read len bytes from guest memory into a host vector.
-    std::vector<uint8_t> ConsumeOutput(uint64_t ptrField, uint64_t lenField);
-    void Dispose(uint64_t guestPtr);
-
-    // Helper: build a 24-byte hardwareBlock from 1-20 byte hardwareID.
-    static std::vector<uint8_t> HardwareBlock(std::span<const uint8_t> id);
-
-    uint64_t GuestRead64(uint64_t addr);
-    uint32_t GuestRead32(uint64_t addr);
-    void     GuestWrite(uint64_t addr, const void* src, size_t len);
-    void     GuestWriteU8(uint64_t addr, uint8_t v);
-
-    // ── state ─────────────────────────────────────────────────────────────────
-    uc_engine*               uc_     = nullptr;
-    std::unique_ptr<SapShims> shims_;
 };

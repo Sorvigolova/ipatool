@@ -38,6 +38,13 @@ public:
     // Throws std::runtime_error if the symbol is not found.
     uint64_t Export(std::string_view symbol, uint64_t loadBase) const;
 
+    // Same lookup as Export(), but reads nicer at call sites that resolve a
+    // *local* (non-exported) symbol — e.g. the FairPlay/ADI workers that live
+    // inside AppleMediaServices as local nlist symbols rather than exports.
+    uint64_t Symbol(std::string_view symbol, uint64_t loadBase) const {
+        return Export(symbol, loadBase);
+    }
+
     // Apply dyld rebases and external bindings to the data buffer in-place.
     // resolve(symbolName) must return the emulator load address of that symbol,
     // or throw std::runtime_error("…") if unknown.
@@ -93,7 +100,8 @@ private:
     void WalkTrie(const uint8_t* trie, size_t len,
                   size_t node, std::string& prefix);
 
-    // Symbol table fallback — fills exports_ for any symbols not in trie.
+    // Symbol table — fills exports_ for external AND local section symbols not
+    // already in the export trie (needed for AMS's local FairPlay/ADI workers).
     void ParseSymtab(const uint8_t* syms, uint32_t nsyms,
                      const char*   strtab, uint32_t strsize);
 

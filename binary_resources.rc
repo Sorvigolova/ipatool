@@ -1,0 +1,10 @@
+#include "binary_resources.h"
+
+// Apple dylib/cert blobs embedded as raw binary resources.
+// Paths are relative to the .rc file location (project root).
+// Populate binary_assets/ with the asset files before building.
+
+IDR_BINARY_COREFP        RCDATA "binary_assets/CoreFP"
+IDR_BINARY_COREFP_ICXS   RCDATA "binary_assets/CoreFP.icxs"
+IDR_BINARY_COREADI       RCDATA "binary_assets/CoreADI"
+IDR_BINARY_APPLEMEDIASERVICES RCDATA "binary_assets/AppleMediaServices"

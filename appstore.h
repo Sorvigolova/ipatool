@@ -51,7 +51,7 @@ std::string build_query(const std::map<std::string, std::string>& params);
 
 // Forward declaration — SapSigner.h for full type
 class SapSigner;
-class StoreAgentMachine;
+class CryptoEngine;
 
 class AppStore {
 public:
@@ -151,7 +151,7 @@ public:
 public:
     void set_debug(bool v); // also enables SapSigner HTTP dumps
 
-    // ── Store AMD (anisette) — 10.9 CoreADI under storeagent emulation ───────
+    // ── Store AMD (anisette) — 10.9 CoreADI via the AMS agent ───────
     // Native authentication (bag.xml?guid=&ix=6 → /auth/v1/native) and the
     // commerce download/purchase requests carry X-Apple-AMD / X-Apple-AMD-M
     // once the anonymous DSID (-1) is provisioned. The server drives it:
@@ -163,7 +163,7 @@ public:
     // --debug prints the exchange as "[ADI] …" lines.
 
     // ── kbsync ────────────────────────────────────────────────────────────────
-    // Generates the kbsync blob for an account DSID by running storeagent's
+    // Generates the kbsync blob for an account DSID by running the agent's
     // FairPlayGlobalContextInit + FairPlayKBSyncDataWithDSID under the
     // emulator. Local only — no request is sent to Apple. Throws on failure.
     std::vector<uint8_t> generate_kbsync(uint64_t dsid);
@@ -221,12 +221,12 @@ private:
     std::string m_bagMdFinish;           // bag md-finish-provisioning (if present)
     std::string m_bagAmdFinish;          // bag amd-finish-provisioning (if present)
     std::string m_mdFamily = "X-Apple-AMD"; // header family (AMD by default; MD if the server asks with x-apple-md-action)
-    std::shared_ptr<StoreAgentMachine> m_adi; // CoreADI + FairPlay, lives for the run
-    uint32_t    m_adiCtx = 0;            // FairPlay global context on m_adi (0 = not initialised yet)
+    std::shared_ptr<CryptoEngine> m_engine; // CoreADI + FairPlay, lives for the run
+    uint32_t    m_adiCtx = 0;            // FairPlay global context on m_engine (0 = not initialised yet)
 
     void init_store_adi(const std::string& cookieFile);
-    StoreAgentMachine& adi_machine();    // lazy create + import state (cheap: NO FairPlay init)
-    // Lazy FairPlayGlobalContextInit on m_adi — the slow part (~15-20 s under
+    CryptoEngine& engine();    // lazy create + import state (cheap: NO FairPlay init)
+    // Lazy FairPlayGlobalContextInit on m_engine — the slow part (~15-20 s under
     // Unicorn). Only kbsync and the keybag import need the context; OTP
     // generation (X-Apple-MD headers) and erase do not, so they never pay for it.
     // IPATOOL_ADI_EAGER_FP=1 restores the old behaviour (init right at creation).
