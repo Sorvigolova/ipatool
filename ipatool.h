@@ -72,10 +72,6 @@ struct Account {
     std::string   storeFront;
     SecureString  password;       // encrypted in memory
     std::string   pod;
-    // Cached kbsync blob (base64). Bound to directoryServicesID + hardwareID,
-    // NOT to the session token, so it survives password/xToken refreshes and is
-    // only regenerated when the download endpoint rejects it. Empty = none yet.
-    std::string   kbsync;
     // Fictitious-but-valid device serial for the volumeStoreDownload serialNumber field.
     // Derived from the request GUID (device MAC), so it is unique per machine.
     // Generated at login; deterministic, so it survives token refreshes.

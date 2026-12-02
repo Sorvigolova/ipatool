@@ -79,7 +79,7 @@ static constexpr uint32_t LC_DYLD_EXPORTS_TRIE   = 0x80000033u;
 static constexpr uint8_t  N_STAB = 0xE0;   // debug/stab entries (skip these)
 static constexpr uint8_t  N_TYPE  = 0x0E;
 static constexpr uint8_t  N_SECT  = 0x0E;
-static constexpr uint8_t  N_EXT   = 0x01;
+[[maybe_unused]] static constexpr uint8_t  N_EXT   = 0x01;
 
 // Rebase opcodes
 static constexpr uint8_t REBASE_OPCODE_MASK                           = 0xF0;
