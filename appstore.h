@@ -370,7 +370,8 @@ private:
                        const Account&   acc,
                        const std::string& srcPath,
                        const std::string& dstPath,
-                       const std::vector<Sinf>& sinfs);
+                       const std::vector<Sinf>& sinfs,
+                       const std::string& displayVersion = "");
 
 #ifdef HAVE_MINIZIP
     static void patch_with_minizip(const std::string& srcPath,

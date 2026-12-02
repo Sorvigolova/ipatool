@@ -1245,7 +1245,7 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
 
     verify_and_report(tmpDest);
 
-    apply_patches(item, acc, tmpDest, dest, sinfs);
+    apply_patches(item, acc, tmpDest, dest, sinfs, version);
     fs::remove(ipt::fs_path(tmpDest));
 
     return {dest, sinfs};
@@ -3287,7 +3287,8 @@ void AppStore::apply_patches(const PlistDict& item,
                    const Account&   acc,
                    const std::string& srcPath,
                    const std::string& dstPath,
-                   const std::vector<Sinf>& sinfs)
+                   const std::vector<Sinf>& sinfs,
+                   const std::string& displayVersion)
 {
 #ifdef HAVE_MINIZIP
     auto metaIt = item.find("metadata");
@@ -3298,6 +3299,14 @@ void AppStore::apply_patches(const PlistDict& item,
     // Add account identity fields
     metadata["appleId"]  = PlistValue::makeString(acc.email);
     metadata["userName"] = PlistValue::makeString(acc.name);
+
+    // Override the version with the one computed from the IPA's own Info.plist.
+    // The store metadata's bundleShortVersionString sometimes reports the CURRENT
+    // marketing version for an old externalVersionID (Apple glitch), so without
+    // this the embedded iTunesMetadata.plist would disagree with both the Info.plist
+    // and the download filename. Empty = probe failed upstream → keep store value.
+    if (!displayVersion.empty())
+        metadata["bundleShortVersionString"] = PlistValue::makeString(displayVersion);
 
     // purchaseDate — current download time (iTunes uses download time, not purchase time)
     time_t now = std::time(nullptr);
