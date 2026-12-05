@@ -743,7 +743,7 @@ add_executable(ipatool
     device_mac.cpp
     appstore.cpp
     http_client.cpp
-    win_proxy.cpp
+    system_proxy.cpp
     plist.cpp
     sha2.cpp
     aes.cpp
@@ -1157,6 +1157,12 @@ else()
             "-framework CoreServices"
             z
         )
+    elseif(NOT APPLE AND NOT STATIC_BUILD)
+        # Linux dynamic: system-proxy detection dlopen()s libproxy.so.1 at
+        # runtime. dlopen needs libdl on glibc < 2.34 (it was merged into libc
+        # after that; CMAKE_DL_LIBS is then empty, so this stays harmless).
+        # Static Linux already links dl via STATIC_LINK_LIBS above.
+        target_link_libraries(ipatool PRIVATE ${CMAKE_DL_LIBS})
     endif()
 endif()
 

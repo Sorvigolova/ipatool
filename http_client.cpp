@@ -1,7 +1,7 @@
 #include "http_client.h"
 #include "path_utf8.h"   // ipt::fopen_utf8 / ipt::fs_path — Unicode paths on Windows
 #include "apple_pin_ca.h"  // embedded Apple-CA bundle for cert pinning
-#include "win_proxy.h"     // native system-proxy resolution (standalone, no wrapper)
+#include "system_proxy.h"     // native system-proxy resolution (standalone, no wrapper)
 #include <curl/curl.h>
 #include <cstring>
 #include <mutex>

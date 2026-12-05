@@ -30,7 +30,7 @@
 #endif
 
 #include <curl/curl.h>   // SAP HTTP client — all platforms
-#include "win_proxy.h"   // system-proxy resolution (standalone, no wrapper)
+#include "system_proxy.h"   // system-proxy resolution (standalone, no wrapper)
 
 #include <algorithm>
 #include <cstdio>
