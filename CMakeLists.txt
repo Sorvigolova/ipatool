@@ -743,6 +743,7 @@ add_executable(ipatool
     device_mac.cpp
     appstore.cpp
     http_client.cpp
+    win_proxy.cpp
     plist.cpp
     sha2.cpp
     aes.cpp
@@ -981,7 +982,7 @@ if(STATIC_BUILD AND MINGW)
         ${MBEDTLS_LIB_CRYPTO_MINGW}
         -Wl,--start-group -lminizip -lz -lbz2 -Wl,--end-group
         # Schannel + Windows system deps
-        ws2_32 crypt32 bcrypt secur32 wldap32 normaliz iphlpapi shell32)
+        ws2_32 crypt32 bcrypt secur32 wldap32 normaliz iphlpapi shell32 winhttp)
     target_include_directories(ipatool PRIVATE "${STATIC_CURL_INCLUDE}" "${MBEDTLS_MINGW_INCLUDE}")
     add_dependencies(ipatool curl_static_mingw mbedtls_static_mingw)
     # -static → pull libgcc/libstdc++/libwinpthread in too; unicorn bundles its
@@ -1058,7 +1059,7 @@ if(WIN32)
   if(MSVC)
     # iphlpapi  = GetAdaptersInfo (MAC address)
     # ws2_32    = Winsock (used by curl internally too)
-    target_link_libraries(ipatool PRIVATE iphlpapi ws2_32 crypt32 wldap32 normaliz shell32)
+    target_link_libraries(ipatool PRIVATE iphlpapi ws2_32 crypt32 wldap32 normaliz shell32 winhttp)
 
     # ── Release build: strip debug info from EXE, keep PDB separate ─────────────
     # /DEBUG:NONE  — no debug directory embedded in EXE (no PDB reference)
@@ -1130,7 +1131,7 @@ if(WIN32)
         # add the Windows system deps + minizip here. (Static is fully handled by
         # the MinGW single-file branch above.)
         target_link_libraries(ipatool PRIVATE
-            iphlpapi ws2_32 crypt32 bcrypt secur32 wldap32 normaliz shell32
+            iphlpapi ws2_32 crypt32 bcrypt secur32 wldap32 normaliz shell32 winhttp
             -Wl,--start-group -lminizip -lz -lbz2 -Wl,--end-group)
         target_link_options(ipatool PRIVATE -static-libgcc -static-libstdc++)
     endif()

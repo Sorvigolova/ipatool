@@ -30,6 +30,7 @@
 #endif
 
 #include <curl/curl.h>   // SAP HTTP client — all platforms
+#include "win_proxy.h"   // system-proxy resolution (standalone, no wrapper)
 
 #include <algorithm>
 #include <cstdio>
@@ -283,6 +284,13 @@ static std::vector<uint8_t> curl_request(
 
     CurlResponse resp;
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    // Route SAP setup/cert fetches through the same system proxy as the main
+    // client, so standalone works on proxy-only networks (and the traffic is
+    // visible to a debugging proxy). "" → direct, or env proxy handled by libcurl.
+    const std::string sapProxy       = system_proxy_for_url(url);
+    const bool        sapProxyActive = !sapProxy.empty();
+    if (sapProxyActive)
+        curl_easy_setopt(curl, CURLOPT_PROXY, sapProxy.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlResponse::WriteCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, userAgent.c_str());
@@ -315,6 +323,20 @@ static std::vector<uint8_t> curl_request(
     }
 
     CURLcode res = curl_easy_perform(curl);
+    // Proxy->direct fallback: if the proxy itself was unreachable (DNS / TCP
+    // connect / tunnel), retry once on a direct connection. A failure after
+    // the direct retry means the SAP server is unreachable — not that the
+    // machine is offline. Connect-stage errors arrive before any body bytes,
+    // so re-running the handle cannot duplicate written data.
+    if (sapProxyActive &&
+        (res == CURLE_COULDNT_RESOLVE_PROXY || res == CURLE_COULDNT_CONNECT
+#ifdef CURLE_PROXY
+         || res == CURLE_PROXY
+#endif
+        )) {
+        curl_easy_setopt(curl, CURLOPT_PROXY, "");  // "" forces a direct connection
+        res = curl_easy_perform(curl);
+    }
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.statusCode);
     if (hdrs) curl_slist_free_all(hdrs);
     curl_easy_cleanup(curl);

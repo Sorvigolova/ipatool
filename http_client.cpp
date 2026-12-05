@@ -1,6 +1,10 @@
 #include "http_client.h"
 #include "path_utf8.h"   // ipt::fopen_utf8 / ipt::fs_path — Unicode paths on Windows
+#include "apple_pin_ca.h"  // embedded Apple-CA bundle for cert pinning
+#include "win_proxy.h"     // native system-proxy resolution (standalone, no wrapper)
 #include <curl/curl.h>
+#include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <cctype>
 #include <cstdio>
@@ -12,12 +16,108 @@
 #include <atomic>
 #include <random>
 #include <vector>
+#include <cstdlib>       // std::getenv
 #if defined(_WIN32)
 #  include <process.h>   // _getpid
 #  include <io.h>        // _isatty, _fileno
 #else
 #  include <unistd.h>    // getpid, isatty
 #endif
+
+// ── Certificate pinning (CA-anchored, host-scoped) ────────────────────────────
+// We pin only the two FIXED, security-critical hosts:
+//   init.itunes.apple.com — the bag (root of trust: it names the auth host)
+//   auth.itunes.apple.com — native authenticate, which carries the password
+// For these, we verify the chain against OUR embedded Apple-CA bundle
+// (apple_pin_ca.h: the "Apple Public EV Server RSA CA 1 - G1" intermediate + its
+// "DigiCert Global Root G2" root) instead of the system trust store, via
+// CURLOPT_CAINFO_BLOB + SSL_VERIFYPEER/VERIFYHOST. Anchoring on the CA — not the
+// short-lived leaf, which Apple rotates every few months — means leaf rotation
+// never breaks us, while a traffic sniffer's custom root (Charles/Fiddler/
+// mitmproxy install one into the Windows store) fails to validate against this
+// bundle. A tampered bag can't redirect the password either: the CA check binds
+// to the host actually connected to.
+//
+// buyProduct / download-setup are NOT pinned: they come from per-account pod
+// hosts (p<N>-buy.itunes.apple.com) whose certs differ per pod. CDN downloads
+// (get_range/download*) aren't pinned either (md5-verified).
+//
+// NOTE (must verify on Windows): Schannel's CAINFO_BLOB support is version-
+// dependent. Without CURLSSLOPT_NATIVE_CA (we don't set it), modern curl should
+// verify ONLY against this bundle and ignore the system store — i.e. reject a
+// mitmproxy custom root. CONFIRM empirically: a pinned build must fail through
+// mitmproxy, and IPATOOL_NO_PIN=1 must then pass. If Schannel still accepts
+// system-store roots, fall back to leaf-pinning or an mbedTLS curl on Windows.
+
+// Host of an https URL: the text between "://" and the next '/' or ':'.
+static std::string url_host(const std::string& url) {
+    auto s = url.find("://");
+    s = (s == std::string::npos) ? 0 : s + 3;
+    auto e = url.find_first_of("/:", s);
+    return url.substr(s, (e == std::string::npos ? url.size() : e) - s);
+}
+
+// True if this URL's host must be verified against our Apple-CA bundle. Pinning
+// is skipped when IPATOOL_NO_PIN is set (deliberate mitmproxy/Charles debugging,
+// whose re-signed cert this bundle would otherwise reject — by design).
+static bool host_is_pinned(const std::string& url) {
+    const char* v = std::getenv("IPATOOL_NO_PIN");
+    if (v && *v && *v != '0') return false;
+    std::string host = url_host(url);
+    return host == "init.itunes.apple.com" || host == "auth.itunes.apple.com";
+}
+
+// System proxy, resolved once per process (first request's URL is representative —
+// all our traffic is Apple hosts) and reused for every handle, including the
+// parallel download chunks. "" = direct, or env proxy present (libcurl uses env).
+static std::once_flag g_proxyOnce;
+static std::string    g_proxy;              // resolved system proxy ("" = none/direct)
+static bool           g_proxyActive = false; // true once a non-empty proxy was resolved
+
+static void resolve_system_proxy_once(const std::string& url) {
+    std::call_once(g_proxyOnce, [&] {
+        g_proxy       = system_proxy_for_url(url);
+        g_proxyActive = !g_proxy.empty();
+    });
+}
+
+static void apply_system_proxy(CURL* curl, const std::string& url) {
+    resolve_system_proxy_once(url);
+    if (g_proxyActive)
+        curl_easy_setopt(curl, CURLOPT_PROXY, g_proxy.c_str());
+}
+
+// A failure where the PROXY ITSELF could not be reached — DNS, TCP connect, or
+// HTTP/SOCKS tunnel setup — as opposed to a failure while talking to the target
+// server through a working proxy. Only these justify a direct-connection retry.
+static bool is_proxy_connect_error(CURLcode rc) {
+    switch (rc) {
+        case CURLE_COULDNT_RESOLVE_PROXY:   // proxy hostname did not resolve
+        case CURLE_COULDNT_CONNECT:         // TCP connect failed — to the proxy, since one is set
+#ifdef CURLE_PROXY
+        case CURLE_PROXY:                   // proxy CONNECT / SOCKS handshake failed (curl >= 7.73)
+#endif
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Perform the transfer with a proxy->direct fallback:
+//   1. If a system proxy was applied, try through it.
+//   2. If the proxy itself is unreachable, retry once on a DIRECT connection.
+//   3. If that also fails, the error propagates as-is: the SERVER is
+//      unreachable — which does NOT mean the machine has no internet.
+// The fallback fires only on connect-stage proxy errors, before any response
+// bytes arrive, so re-running the same handle cannot duplicate written data.
+static CURLcode perform_with_proxy_fallback(CURL* curl) {
+    CURLcode rc = curl_easy_perform(curl);
+    if (g_proxyActive && is_proxy_connect_error(rc)) {
+        curl_easy_setopt(curl, CURLOPT_PROXY, "");  // "" forces a direct connection
+        rc = curl_easy_perform(curl);
+    }
+    return rc;
+}
 
 // ── Write callbacks ───────────────────────────────────────────────────────────
 
@@ -201,6 +301,7 @@ HttpResponse HttpClient::get_range(const std::string& url,
     CappedBuf    sink{ &respBody, maxBytes };
 
     curl_easy_setopt(curl, CURLOPT_URL,            url.c_str());
+    apply_system_proxy(curl, url);
     curl_easy_setopt(curl, CURLOPT_USERAGENT,      USER_AGENT);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);   // the .ipa URL may redirect
@@ -220,7 +321,7 @@ HttpResponse HttpClient::get_range(const std::string& url,
     }
     if (hdrs) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
 
-    CURLcode rc = curl_easy_perform(curl);
+    CURLcode rc = perform_with_proxy_fallback(curl);
     if (hdrs) curl_slist_free_all(hdrs);
 
     if (rc != CURLE_OK) {
@@ -282,6 +383,7 @@ void HttpClient::download(const std::string& url,
         std::map<std::string, std::string> respHeaders;
 
         curl_easy_setopt(curl, CURLOPT_URL,             url.c_str());
+        apply_system_proxy(curl, url);
         curl_easy_setopt(curl, CURLOPT_USERAGENT,       USER_AGENT);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION,  1L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER,  1L);
@@ -303,7 +405,7 @@ void HttpClient::download(const std::string& url,
         }
 
         // ── Perform ──────────────────────────────────────────────────────
-        rc = curl_easy_perform(curl);
+        rc = perform_with_proxy_fallback(curl);
 
         knownTotal     = ds.total;       // save for next attempt
         currentStart  += ds.received;    // advance offset by bytes actually written
@@ -518,6 +620,7 @@ bool HttpClient::download_parallel(const std::string& url,
             if (strongEtag) { ifRange = "If-Range: " + etag; hdrs = curl_slist_append(hdrs, ifRange.c_str()); }
 
             curl_easy_setopt(curl, CURLOPT_URL,             url.c_str());
+            apply_system_proxy(curl, url);
             curl_easy_setopt(curl, CURLOPT_USERAGENT,       USER_AGENT);
             curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION,  1L);
             curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER,  1L);
@@ -548,7 +651,7 @@ bool HttpClient::download_parallel(const std::string& url,
                     inflight[wk].store(0);
                     curl_easy_setopt(curl, CURLOPT_RANGE, rangeSpec.c_str());
 
-                    CURLcode rc = curl_easy_perform(curl);
+                    CURLcode rc = perform_with_proxy_fallback(curl);
                     long code = 0;
                     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
                     if (cancelled.load()) break;
@@ -728,6 +831,7 @@ bool HttpClient::download_parallel(const std::string& url,
             hdrs = curl_slist_append(hdrs, ifRange.c_str());
 
             curl_easy_setopt(curl, CURLOPT_URL,             url.c_str());
+            apply_system_proxy(curl, url);
             curl_easy_setopt(curl, CURLOPT_USERAGENT,       USER_AGENT);
             curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION,  1L);
             curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER,  1L);
@@ -745,7 +849,7 @@ bool HttpClient::download_parallel(const std::string& url,
             curl_easy_setopt(curl, CURLOPT_HEADERDATA,      &respHeaders);
             load_cookies(curl, m_cookieFile);   // read-only; workers never write the jar
 
-            CURLcode rc = curl_easy_perform(curl);
+            CURLcode rc = perform_with_proxy_fallback(curl);
             long code = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
             fclose(fp);
@@ -858,6 +962,7 @@ bool HttpClient::download_range(const std::string& url,
         hdrs = curl_slist_append(hdrs, "Accept-Encoding: identity");  // exact byte range
 
         curl_easy_setopt(curl, CURLOPT_URL,             url.c_str());
+        apply_system_proxy(curl, url);
         curl_easy_setopt(curl, CURLOPT_USERAGENT,       USER_AGENT);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION,  1L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER,  1L);
@@ -872,7 +977,7 @@ bool HttpClient::download_range(const std::string& url,
         curl_easy_setopt(curl, CURLOPT_HEADERDATA,      &respHeaders);
         load_cookies(curl, m_cookieFile);   // read-only
 
-        CURLcode rc = curl_easy_perform(curl);
+        CURLcode rc = perform_with_proxy_fallback(curl);
         long code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         curl_slist_free_all(hdrs);
@@ -924,8 +1029,17 @@ HttpResponse HttpClient::perform(const std::string& method,
         std::string  respBody;
 
         curl_easy_setopt(curl, CURLOPT_URL,            url.c_str());
+        apply_system_proxy(curl, url);
         curl_easy_setopt(curl, CURLOPT_USERAGENT,      USER_AGENT);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        if (host_is_pinned(url)) {                     // only init. (bag) + auth. (password)
+            struct curl_blob ca;
+            ca.data  = const_cast<char*>(APPLE_PIN_CA_PEM);
+            ca.len   = std::strlen(APPLE_PIN_CA_PEM);
+            ca.flags = CURL_BLOB_COPY;
+            curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB,    &ca);
+            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+        }
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT,        30L);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  body_write_cb);
@@ -952,7 +1066,7 @@ HttpResponse HttpClient::perform(const std::string& method,
         }
 
         // ── Perform ──────────────────────────────────────────────────────
-        rc = curl_easy_perform(curl);
+        rc = perform_with_proxy_fallback(curl);
         if (hdrs) curl_slist_free_all(hdrs);
 
         if (rc == CURLE_OK) {
