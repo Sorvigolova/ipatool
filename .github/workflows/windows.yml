@@ -12,11 +12,10 @@ name: Windows build
 # prevalence over time. It is not an "AV false-positive fix".
 
 on:
-  push:
-    branches: [ main, master ]
-    tags: [ 'v*' ]
-  pull_request:
-  workflow_dispatch:
+  workflow_dispatch:   # manual only — run the Windows (MSVC + MinGW) check on demand
+# No automatic triggers: release builds are handled by release.yml (on tag v*).
+# Run this from the Actions tab when you want to verify the Windows builds,
+# including MinGW/UCRT64, which release.yml does not build.
 
 jobs:
   # ── MSVC + vcpkg (x64 static) ─────────────────────────────────────────────
