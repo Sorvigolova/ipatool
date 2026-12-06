@@ -106,6 +106,20 @@ jobs:
             mingw-w64-ucrt-x86_64-minizip
             mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-bzip2
+            mingw-w64-ucrt-x86_64-python
+
+      - name: Ensure python3 is available
+        run: |
+          # The mbedtls ExternalProject patch step invokes `python3 config.py ...`
+          # (MBEDTLS_THREADING_C/PTHREAD). MSYS2's mingw python installs as
+          # python.exe, so alias it to python3 if that name isn't present —
+          # otherwise the hardcoded `python3` isn't found by the cmd.exe that
+          # CMake spawns for the patch step.
+          if ! command -v python3 >/dev/null 2>&1; then
+            src="$(command -v python)"
+            cp "$src" "$(dirname "$src")/python3.exe"
+          fi
+          python3 --version
 
       - name: Configure & build
         run: |
