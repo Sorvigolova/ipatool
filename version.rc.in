@@ -1,0 +1,38 @@
+// Auto-generated from version.rc.in by CMake — do NOT edit the generated file.
+// The single source of truth for the version is `project(ipatool VERSION ...)`
+// in CMakeLists.txt; the four-part Windows version (e.g. 1.3.7.0) is derived
+// from it automatically. Nothing here is hand-edited per build.
+#include <windows.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    @IPATOOL_VERSION_MAJOR@,@IPATOOL_VERSION_MINOR@,@IPATOOL_VERSION_PATCH@,@IPATOOL_VERSION_TWEAK@
+ PRODUCTVERSION @IPATOOL_VERSION_MAJOR@,@IPATOOL_VERSION_MINOR@,@IPATOOL_VERSION_PATCH@,@IPATOOL_VERSION_TWEAK@
+ FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
+ FILEFLAGS      0x0L
+ FILEOS         VOS_NT_WINDOWS32
+ FILETYPE       VFT_APP
+ FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"   // U.S. English (0x0409), Unicode code page (0x04B0)
+        BEGIN
+            VALUE "CompanyName",      "@IPATOOL_COMPANY@"
+            VALUE "FileDescription",  "@IPATOOL_DESCRIPTION@"
+            VALUE "FileVersion",      "@IPATOOL_VERSION_STR@"
+            VALUE "InternalName",     "@IPATOOL_INTERNAL_NAME@"
+            VALUE "OriginalFilename", "@IPATOOL_ORIGINAL_FILENAME@"
+            VALUE "ProductName",      "@IPATOOL_PRODUCT@"
+            VALUE "ProductVersion",   "@IPATOOL_VERSION_STR@"
+            VALUE "LegalCopyright",   "@IPATOOL_COPYRIGHT@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 0x04B0
+    END
+END
+
+// Application manifest (asInvoker / UTF-8 / long-path / supportedOS), generated
+// alongside this file; embedded as the process manifest (resource id 1).
+1 RT_MANIFEST "@IPATOOL_MANIFEST_PATH@"

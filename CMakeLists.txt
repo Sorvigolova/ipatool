@@ -19,7 +19,7 @@ if(STATIC_BUILD AND WIN32)
     endif()
 endif()
 
-project(ipatool VERSION 1.0 LANGUAGES CXX)
+project(ipatool VERSION 1.3.7 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -736,6 +736,38 @@ endif()
 
 # ── Target ────────────────────────────────────────────────────────────────────
 
+# ── Windows version resource + application manifest ───────────────────────────
+# Single source of truth for the version is project(... VERSION ...) at the top.
+# version.rc and app.manifest are generated from *.in templates, so the four-part
+# Windows version (1.3.7 -> 1.3.7.0) is derived automatically — nothing here is
+# hand-edited per build. To release a new version, bump it once in project().
+if(WIN32)
+    set(IPATOOL_VERSION_MAJOR ${PROJECT_VERSION_MAJOR})
+    set(IPATOOL_VERSION_MINOR ${PROJECT_VERSION_MINOR})
+    set(IPATOOL_VERSION_PATCH ${PROJECT_VERSION_PATCH})
+    if(PROJECT_VERSION_TWEAK)
+        set(IPATOOL_VERSION_TWEAK ${PROJECT_VERSION_TWEAK})
+    else()
+        set(IPATOOL_VERSION_TWEAK 0)   # Windows wants 4 parts
+    endif()
+    set(IPATOOL_VERSION_STR
+        "${IPATOOL_VERSION_MAJOR}.${IPATOOL_VERSION_MINOR}.${IPATOOL_VERSION_PATCH}.${IPATOOL_VERSION_TWEAK}")
+
+    set(IPATOOL_COMPANY           "Vladimir")
+    set(IPATOOL_PRODUCT           "Ipatool.cpp")
+    set(IPATOOL_DESCRIPTION       "Ipatool.cpp")
+    set(IPATOOL_INTERNAL_NAME     "ipatool")
+    set(IPATOOL_ORIGINAL_FILENAME "ipatool.exe")
+    set(IPATOOL_COPYRIGHT         "Copyright (C) 2026 Vladimir")
+
+    # Manifest first — version.rc references the generated file by absolute path.
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/app.manifest.in
+                   ${CMAKE_CURRENT_BINARY_DIR}/app.manifest @ONLY)
+    set(IPATOOL_MANIFEST_PATH ${CMAKE_CURRENT_BINARY_DIR}/app.manifest)
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/version.rc.in
+                   ${CMAKE_CURRENT_BINARY_DIR}/version.rc @ONLY)
+endif()
+
 add_executable(ipatool
     main.cpp
     protect.cpp
@@ -754,6 +786,8 @@ add_executable(ipatool
     CryptoEngine.cpp
     # Windows resources (binary assets embedded in EXE)
     $<$<PLATFORM_ID:Windows>:binary_resources.rc>
+    # Windows version info + application manifest (generated from *.in templates)
+    $<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_BINARY_DIR}/version.rc>
     # Headers
     appstore.h
     device_mac.h
@@ -1081,6 +1115,10 @@ if(WIN32)
     target_link_libraries(ipatool PRIVATE "${UNICORN_LIBRARY}")
     target_link_options(ipatool PRIVATE
         /NODEFAULTLIB:LIBCMTD  # exclude debug CRT from Release build
+        # We embed our own manifest via version.rc (resource id 1 RT_MANIFEST).
+        # Stop the linker generating+embedding its default one, which would
+        # otherwise clash with ours ("manifest resource already defined").
+        /MANIFEST:NO
     )
 
     # Suppress MSVC warnings about "unsafe" CRT functions
