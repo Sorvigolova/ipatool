@@ -2,20 +2,14 @@ name: Windows build
 
 # Builds both Windows variants the project supports — MSVC (vcpkg, static) and
 # MinGW (MSYS2, static single-file) — and uploads each ipatool.exe as an artifact.
+# The Apple binary assets (binary_assets/) are committed to the repo, so the
+# checkout provides everything binary_resources.rc needs; no extra setup.
 #
 # NOTE ON ANTIVIRUS: building in CI does NOT by itself change AV/ML detections —
 # the bytes are what get scanned, and they depend on the toolchain, not on where
 # the build ran. The real, indirect benefits are reproducible builds, ready
-# release artifacts, and (if you publish via GitHub Releases) reputation/
+# release artifacts, and (if you publish via GitHub Releases) reputation /
 # prevalence over time. It is not an "AV false-positive fix".
-#
-# REQUIRED SECRET — Apple binary assets:
-#   binary_resources.rc embeds binary_assets/{CoreFP, CoreFP.icxs, CoreADI,
-#   AppleMediaServices}, which are NOT committed to the repo. Provide them to CI
-#   via a repo secret ASSETS_URL pointing to a .zip of those four files (e.g. a
-#   private release asset or object-storage URL). Without it the .rc compile
-#   fails. Alternatives: check out a private assets repo, or restore from a
-#   cache you seed once — swap the "Provide Apple binary assets" step accordingly.
 
 on:
   push:
@@ -44,20 +38,6 @@ jobs:
           script: |
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
             core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
-      - name: Provide Apple binary assets
-        shell: pwsh
-        env:
-          ASSETS_URL: ${{ secrets.ASSETS_URL }}
-        run: |
-          New-Item -ItemType Directory -Force -Path binary_assets | Out-Null
-          if (-not $env:ASSETS_URL) {
-            Write-Error "Secret ASSETS_URL is not set. binary_assets/ would be empty and binary_resources.rc would fail to compile. See the header of this workflow for options."
-            exit 1
-          }
-          Invoke-WebRequest -Uri $env:ASSETS_URL -OutFile assets.zip
-          Expand-Archive -Force assets.zip -DestinationPath binary_assets
-          Get-ChildItem binary_assets
 
       - name: Install dependencies (vcpkg)
         shell: pwsh
@@ -106,19 +86,6 @@ jobs:
             mingw-w64-x86_64-zlib
             mingw-w64-x86_64-bzip2
             mingw-w64-x86_64-nlohmann-json
-
-      - name: Provide Apple binary assets
-        env:
-          ASSETS_URL: ${{ secrets.ASSETS_URL }}
-        run: |
-          mkdir -p binary_assets
-          if [ -z "$ASSETS_URL" ]; then
-            echo "Secret ASSETS_URL is not set. binary_assets/ would be empty and binary_resources.rc would fail to compile. See the header of this workflow for options." >&2
-            exit 1
-          fi
-          curl -L "$ASSETS_URL" -o assets.zip
-          unzip -o assets.zip -d binary_assets
-          ls -l binary_assets
 
       - name: Configure & build
         run: |
