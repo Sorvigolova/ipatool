@@ -22,7 +22,13 @@ jobs:
   # ── MSVC + vcpkg (x64 static) ─────────────────────────────────────────────
   msvc:
     name: MSVC (x64 static)
-    runs-on: windows-latest
+    # windows-latest migrated to Visual Studio 2026 (June 2026), so the
+    # "Visual Studio 17 2022" generator finds no instance there. Pin to the
+    # windows-2022 image, which still ships VS 2022 Enterprise — and matches a
+    # local VS 2022 build. (windows-2022 is GA now but will eventually be
+    # retired; when it is, switch to the "Visual Studio 18 2026" generator on
+    # windows-latest, or use Ninja + ilammy/msvc-dev-cmd.)
+    runs-on: windows-2022
     env:
       VCPKG_DEFAULT_TRIPLET: x64-windows-static
       # Use the GitHub Actions cache as vcpkg's binary cache so curl / mbedTLS /
