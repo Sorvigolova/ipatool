@@ -72,13 +72,16 @@ jobs:
           # system curl is found-but-unused. zlib1g-dev provides libz.a and
           # libminizip-dev provides libminizip(.a) for the static link.
           sudo apt-get install -y \
-            build-essential cmake ninja-build pkg-config python3 \
+            build-essential cmake pkg-config python3 \
             libcurl4-openssl-dev libminizip-dev zlib1g-dev libbz2-dev
 
       - name: Configure & build
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTATIC_BUILD=ON
-          cmake --build build
+          # Default generator (Unix Makefiles), matching the local recipe. The
+          # from-source curl ExternalProject uses `$(MAKE)`, which only works
+          # under the Makefiles generator — Ninja would break that sub-build.
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSTATIC_BUILD=ON
+          cmake --build build --parallel
 
       - uses: actions/upload-artifact@v6
         with:
