@@ -68,7 +68,7 @@ jobs:
         run: cmake --build build --config Release
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: ipatool-msvc-x64
           path: build/Release/ipatool.exe
@@ -133,7 +133,7 @@ jobs:
           cmake --build build
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: ipatool-mingw-x64
           path: build/ipatool.exe
