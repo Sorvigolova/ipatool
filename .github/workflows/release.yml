@@ -66,9 +66,14 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
+          # libcurl4-openssl-dev only satisfies the find_package(CURL REQUIRED)
+          # at CMakeLists.txt:345 (called for every non-MinGW build); the static
+          # Linux target actually links the from-source static libcurl.a, so the
+          # system curl is found-but-unused. zlib1g-dev provides libz.a and
+          # libminizip-dev provides libminizip(.a) for the static link.
           sudo apt-get install -y \
             build-essential cmake ninja-build pkg-config python3 \
-            libminizip-dev zlib1g-dev libbz2-dev
+            libcurl4-openssl-dev libminizip-dev zlib1g-dev libbz2-dev
 
       - name: Configure & build
         run: |
