@@ -84,19 +84,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up MSYS2 (MINGW64)
+      # UCRT64 (not the legacy MINGW64/MSVCRT env): MSYS2 is winding MINGW64
+      # down, and header-only packages like nlohmann-json were already dropped
+      # from the mingw64 repo — hence "target not found". UCRT64 is actively
+      # maintained and is MSYS2's recommended default. Tradeoff: the binary now
+      # depends on the Universal CRT (ucrtbase.dll, present on Windows 10+; on
+      # Windows 7 it needs the UCRT update KB2999226). Switch back to MINGW64 /
+      # mingw-w64-x86_64-* only if you specifically need legacy-MSVCRT parity.
+      - name: Set up MSYS2 (UCRT64)
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-minizip
-            mingw-w64-x86_64-zlib
-            mingw-w64-x86_64-bzip2
-            mingw-w64-x86_64-nlohmann-json
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-minizip
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-bzip2
+            mingw-w64-ucrt-x86_64-nlohmann-json
 
       - name: Configure & build
         run: |
