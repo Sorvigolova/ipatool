@@ -96,6 +96,9 @@ jobs:
         with:
           msystem: UCRT64
           update: true
+          # nlohmann-json is intentionally NOT installed: CMakeLists.txt downloads
+          # the single json.hpp header itself when the package isn't found, so we
+          # avoid depending on a package that MSYS2 ships inconsistently.
           install: >-
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
@@ -103,11 +106,16 @@ jobs:
             mingw-w64-ucrt-x86_64-minizip
             mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-bzip2
-            mingw-w64-ucrt-x86_64-nlohmann-json
 
       - name: Configure & build
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTATIC_BUILD=ON
+          # MSYS2's minizip ships a broken CMake config (minizip-static.cmake
+          # references a minizipstatic.exe that isn't packaged); the FATAL error
+          # it raises aborts configure before our pkg-config fallback runs.
+          # CMAKE_DISABLE_FIND_PACKAGE_minizip skips that CONFIG module so the
+          # pkg-config / manual path in CMakeLists.txt resolves minizip instead.
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTATIC_BUILD=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_minizip=ON
           cmake --build build
 
       - name: Upload artifact
