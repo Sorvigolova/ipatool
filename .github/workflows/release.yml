@@ -1,0 +1,165 @@
+name: Release
+
+# Builds the four release statics — Windows x64, Linux x64, macOS arm64, macOS
+# x86_64 — and, on a version tag, publishes them to a GitHub Release.
+#
+# Triggers: push a tag like v1.3.7 (builds + publishes a Release), or run
+# manually from the Actions tab (builds the four artifacts without publishing).
+#
+# The per-push CI (windows.yml) stays separate and fast; this workflow does the
+# full cross-platform build only for releases.
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+jobs:
+  # ── Windows x64 (MSVC, vcpkg static + mbedtls overlay) ────────────────────
+  windows:
+    name: Windows x64 (static)
+    runs-on: windows-2022   # windows-latest now ships VS 2026; VS 2022 lives here
+    env:
+      VCPKG_DEFAULT_TRIPLET: x64-windows-static
+      VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Enable vcpkg GitHub Actions cache backend
+        uses: actions/github-script@v8
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Install dependencies (vcpkg)
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install `
+            curl nlohmann-json minizip mbedtls unicorn --triplet x64-windows-static `
+            --overlay-ports="$env:GITHUB_WORKSPACE\vcpkg-overlays"
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT\scripts\buildsystems\vcpkg.cmake" `
+            -DSTATIC_BUILD=ON -DVCPKG_TARGET_TRIPLET=x64-windows-static
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --config Release
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ipatool-windows-x64
+          path: build/Release/ipatool.exe
+          if-no-files-found: error
+
+  # ── Linux x64 (static deps, glibc dynamic) ────────────────────────────────
+  linux:
+    name: Linux x64 (static)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build pkg-config python3 \
+            libminizip-dev zlib1g-dev libbz2-dev
+
+      - name: Configure & build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTATIC_BUILD=ON
+          cmake --build build
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ipatool-linux-x64
+          path: build/ipatool
+          if-no-files-found: error
+
+  # ── macOS arm64 (Apple Silicon) ───────────────────────────────────────────
+  macos-arm64:
+    name: macOS arm64 (static)
+    runs-on: macos-15        # macos-15 / macos-latest is Apple Silicon
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Configure & build
+        run: |
+          # Runner already has CMake, the Xcode CLT (clang/make) and python3; no
+          # Homebrew/MacPorts needed. Default generator (Unix Makefiles), matching
+          # the local build recipe.
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSTATIC_BUILD=ON \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build build --parallel
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ipatool-macos-arm64
+          path: build/ipatool
+          if-no-files-found: error
+
+  # ── macOS x86_64 (Intel) ──────────────────────────────────────────────────
+  macos-x86_64:
+    name: macOS x86_64 (static)
+    runs-on: macos-15-intel  # last Intel image (supported into 2027)
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Configure & build
+        run: |
+          # Runner already has CMake, the Xcode CLT (clang/make) and python3; no
+          # Homebrew/MacPorts needed. Default generator (Unix Makefiles), matching
+          # the local build recipe.
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSTATIC_BUILD=ON \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15
+          cmake --build build --parallel
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ipatool-macos-x86_64
+          path: build/ipatool
+          if-no-files-found: error
+
+  # ── Publish GitHub Release (tag only) ─────────────────────────────────────
+  release:
+    name: Publish Release
+    needs: [windows, linux, macos-arm64, macos-x86_64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # needed to create the Release and upload assets
+    steps:
+      - name: Download all build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --dir dist
+
+      - name: Stage release files
+        run: |
+          mkdir -p out
+          cp "dist/ipatool-windows-x64/ipatool.exe" "out/ipatool-windows-x64.exe"
+          cp "dist/ipatool-linux-x64/ipatool"       "out/ipatool-linux-x64"
+          cp "dist/ipatool-macos-arm64/ipatool"     "out/ipatool-macos-arm64"
+          cp "dist/ipatool-macos-x86_64/ipatool"    "out/ipatool-macos-x86_64"
+          chmod +x out/ipatool-linux-x64 out/ipatool-macos-arm64 out/ipatool-macos-x86_64
+          ls -l out
+
+      - name: Create / update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Create the release if it doesn't exist yet; otherwise just (re)upload
+          # the assets. --clobber overwrites assets of the same name on re-runs.
+          if ! gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes \
+              --verify-tag
+          fi
+          gh release upload "${GITHUB_REF_NAME}" out/* --clobber --repo "${GITHUB_REPOSITORY}"
