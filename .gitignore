@@ -1,1 +1,21 @@
 .DS_Store
+
+# ── Build output ──────────────────────────────────────────────────────────
+# CMake build trees (local `cmake -B build` and CI). The generated
+# version.rc / app.manifest live here too, so they are covered automatically.
+/build/
+build*/
+out/            # Visual Studio "Open Folder" CMake default
+install/
+
+# ── IDE / editor ──────────────────────────────────────────────────────────
+.vs/
+.vscode/        # drop this line if you intend to commit shared VS Code settings
+*.user
+CMakeUserPresets.json   # machine-local presets (CMakePresets.json stays tracked)
+
+# ── vcpkg ───────────────────────────────────────────────────────────────────
+# Manifest-mode local install dir, if ever used. NOTE: vcpkg-overlays/ is NOT
+# ignored on purpose — the overlay ports (e.g. mbedtls 4.3.0) must be committed
+# so CI can resolve them. binary_assets/ is likewise intentionally tracked.
+vcpkg_installed/

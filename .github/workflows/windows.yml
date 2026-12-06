@@ -48,8 +48,13 @@ jobs:
       - name: Install dependencies (vcpkg)
         shell: pwsh
         run: |
+          # --overlay-ports points at the in-repo overlay root (vcpkg-overlays/),
+          # which holds the mbedtls port (4.3.0 / tf-psa-crypto). Without it the
+          # runner's builtin registry resolves mbedtls to 3.6.5, diverging from
+          # the local build. Other ports still come from the registry.
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install `
-            curl nlohmann-json minizip mbedtls unicorn --triplet x64-windows-static
+            curl nlohmann-json minizip mbedtls unicorn --triplet x64-windows-static `
+            --overlay-ports="$env:GITHUB_WORKSPACE\vcpkg-overlays"
 
       - name: Configure
         shell: pwsh
