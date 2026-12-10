@@ -92,7 +92,7 @@ jobs:
   # ── macOS arm64 (Apple Silicon) ───────────────────────────────────────────
   macos-arm64:
     name: macOS arm64 (static)
-    runs-on: macos-15        # macos-15 / macos-latest is Apple Silicon
+    runs-on: macos-26        # macos-15 / macos-latest is Apple Silicon
     steps:
       - uses: actions/checkout@v5
 
@@ -114,7 +114,7 @@ jobs:
   # ── macOS x86_64 (Intel) ──────────────────────────────────────────────────
   macos-x86_64:
     name: macOS x86_64 (static)
-    runs-on: macos-15-intel  # last Intel image (supported into 2027)
+    runs-on: macos-26-intel  # last Intel image (supported into 2027)
     steps:
       - uses: actions/checkout@v5
 
