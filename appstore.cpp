@@ -3228,6 +3228,74 @@ Account AppStore::do_login(const std::string& email,
 
 // ── Purchase implementation ───────────────────────────────────────────────
 
+// buyProduct on an account that has not accepted the current Apple Media Services
+// terms returns jingleDocType "buyProductFailure" with an action that redirects to
+// a terms page (no failureType). Detect that so do_purchase can accept the terms
+// and retry instead of reporting a generic purchase failure.
+static bool is_terms_redirect(const PlistDict& data) {
+    auto it = data.find("action");
+    if (it == data.end() || !it->second.isDict()) return false;
+    const PlistDict& action = it->second.dictVal;
+    if (dict_str(action, "kind") != "Goto") return false;
+    const std::string url = dict_str(action, "url");
+    return url.find("termsPage") != std::string::npos
+        || url.find("/account/terms") != std::string::npos;
+}
+
+void AppStore::accept_terms(const Account& acc) {
+    std::string cc = country_code_from_storefront(acc.storeFront);
+    std::transform(cc.begin(), cc.end(), cc.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+
+    const std::map<std::string, std::string> headers = {
+        {"Accept",              "application/json"},
+        {"Content-Type",        "application/json"},
+        {"iCloud-DSID",         acc.directoryServicesID},
+        {"X-Dsid",              acc.directoryServicesID},
+        {"X-Token",             acc.passwordToken.get()},
+        {"X-Apple-Store-Front", acc.storeFront},
+    };
+
+    // 1. Current terms version (getTermsByCountryAndTypeSrv). Authenticated by the
+    //    session cookies + X-Token; no SAP signature needed for terms endpoints.
+    const std::string infoUrl =
+        "https://amp-account.itunes.apple.com/account/terms/info?cc=" + cc
+        + "&termsType=MZStore.NewTermsAndConditionsStatement";
+    if (m_debug) debug_dump_request("terms-info", "GET", infoUrl, headers, "");
+    HttpResponse info = m_http.get(infoUrl, headers);
+    if (m_debug) debug_dump_response("terms-info", info);
+    if (info.statusCode != 200)
+        throw IpaError("terms info request failed: " + std::to_string(info.statusCode));
+
+    json ji = json::parse(info.body, nullptr, /*allow_exceptions=*/false);
+    if (ji.is_discarded() || !ji.is_object())
+        throw IpaError("terms info response was not valid JSON");
+
+    json version;
+    if (ji.contains("latestTermsVersionId") && !ji["latestTermsVersionId"].is_null())
+        version = ji["latestTermsVersionId"];
+    else if (ji.contains("termsVersionId") && !ji["termsVersionId"].is_null())
+        version = ji["termsVersionId"];
+    if (version.is_null())
+        throw IpaError("terms info response had no terms version");
+
+    // 2. Submit acceptance to the terms-check endpoint on the account's pod.
+    const std::string pod_prefix = acc.pod.empty() ? "" : ("p" + acc.pod + "-");
+    const std::string acceptUrl =
+        "https://" + pod_prefix + std::string(PRIVATE_AS_DOMAIN) + "/account/terms";
+    const std::string body = json{{"id", acc.directoryServicesID},
+                                  {"accepted", version}}.dump();
+    if (m_debug) debug_dump_request("terms-accept", "POST", acceptUrl, headers, body);
+    HttpResponse ar = m_http.post(acceptUrl, body, headers);
+    if (m_debug) debug_dump_response("terms-accept", ar);
+    if (ar.statusCode != 200)
+        throw IpaError("terms acceptance failed: " + std::to_string(ar.statusCode));
+
+    json ja = json::parse(ar.body, nullptr, /*allow_exceptions=*/false);
+    if (ja.is_discarded() || !ja.is_object() || !ja.value("isCurrent", false))
+        throw IpaError("Apple did not confirm acceptance of the current terms");
+}
+
 PlistDict AppStore::do_purchase(const Account& acc, const App& app,
                      const std::string& guid, const std::string& pricingParam)
 {
@@ -3260,28 +3328,46 @@ PlistDict AppStore::do_purchase(const Account& acc, const App& app,
     };
 
     std::string body = encode_plist_xml(payload);
-    HttpResponse res = prov_post("buyProduct", url, body, headers,
-                    kAnonAdiDSID, guid, acc.passwordToken.get(), acc.storeFront);
-    PlistDict    data  = decode_plist(res.body);
 
-    std::string failureType     = dict_str(data, "failureType");
-    std::string customerMessage = dict_str(data, "customerMessage");
-    std::string jingleDocType   = dict_str(data, "jingleDocType");
-    int64_t     status          = dict_int(data, "status");
+    // The account may need to accept the current Apple Media Services terms before
+    // buyProduct completes: Apple returns a terms-page redirect, which we satisfy
+    // with accept_terms() and retry the purchase once.
+    bool termsAccepted = false;
+    for (;;) {
+        HttpResponse res = prov_post("buyProduct", url, body, headers,
+                        kAnonAdiDSID, guid, acc.passwordToken.get(), acc.storeFront);
+        PlistDict    data  = decode_plist(res.body);
 
-    if (failureType == FAILURE_TEMPORARILY_UNAVAILABLE)   throw IpaError("item is temporarily unavailable");
-    if (failureType == FAILURE_ALREADY_PURCHASED)         throw IpaError("license already exists");
-    if (customerMessage == CUSTOMER_MSG_SUBSCRIPTION_REQ) throw SubscriptionRequired();
-    if (failureType == FAILURE_PASSWORD_TOKEN_EXPIRED)    throw PasswordTokenExpired();
-    if (customerMessage == CUSTOMER_MSG_SIGN_IN)          throw PasswordTokenExpired();
-    if (!failureType.empty() && !customerMessage.empty()) throw IpaError(customerMessage);
-    if (!failureType.empty())                             throw IpaError("something went wrong");
-    if (res.statusCode == 500)                            throw IpaError("license already exists");
-    if (jingleDocType != "purchaseSuccess" || status != 0)
-        throw IpaError("failed to purchase app");
+        std::string failureType     = dict_str(data, "failureType");
+        std::string customerMessage = dict_str(data, "customerMessage");
+        std::string jingleDocType   = dict_str(data, "jingleDocType");
+        int64_t     status          = dict_int(data, "status");
 
-    // Return full result — caller can use songList if present (paid apps)
-    return data;
+        if (failureType == FAILURE_TEMPORARILY_UNAVAILABLE)   throw IpaError("item is temporarily unavailable");
+        if (failureType == FAILURE_ALREADY_PURCHASED)         throw IpaError("license already exists");
+        if (customerMessage == CUSTOMER_MSG_SUBSCRIPTION_REQ) throw SubscriptionRequired();
+        if (failureType == FAILURE_PASSWORD_TOKEN_EXPIRED)    throw PasswordTokenExpired();
+        if (customerMessage == CUSTOMER_MSG_SIGN_IN)          throw PasswordTokenExpired();
+        if (!failureType.empty() && !customerMessage.empty()) throw IpaError(customerMessage);
+        if (!failureType.empty())                             throw IpaError("something went wrong");
+        if (res.statusCode == 500)                            throw IpaError("license already exists");
+
+        // Terms not accepted: failureType is empty here, so this must come before
+        // the generic failure below. Accept once, then retry the same purchase.
+        if (jingleDocType == "buyProductFailure" && is_terms_redirect(data)) {
+            if (termsAccepted)
+                throw IpaError("Apple still requires terms acceptance after confirming the current terms");
+            accept_terms(acc);
+            termsAccepted = true;
+            continue;
+        }
+
+        if (jingleDocType != "purchaseSuccess" || status != 0)
+            throw IpaError("failed to purchase app");
+
+        // Return full result — caller can use songList if present (paid apps)
+        return data;
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

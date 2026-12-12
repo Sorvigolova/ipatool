@@ -355,6 +355,15 @@ private:
     PlistDict do_purchase(const Account& acc, const App& app,
                          const std::string& guid, const std::string& pricingParam);
 
+    // Accept the current Apple Media Services Terms & Conditions for the account.
+    // buyProduct on an account that has not accepted the latest terms returns a
+    // buyProductFailure that redirects to a terms page instead of completing;
+    // do_purchase calls this, then retries the purchase once. Reads the current
+    // version from getTermsByCountryAndTypeSrv and posts it to the terms-check
+    // endpoint on the account's pod, authenticated by the session cookies +
+    // X-Token (no SAP signature required for terms endpoints).
+    void accept_terms(const Account& acc);
+
     // ── ZIP patching ──────────────────────────────────────────────────────────
     // Injects a patched iTunesMetadata.plist into the downloaded IPA.
     // Uses minizip when available; falls back to a pure C++ copy without patching.
